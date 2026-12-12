@@ -11,7 +11,9 @@ Goal: VFI/glitch window opening on the 90HX → FF fuse burn path; current progr
 ```
 LICENSE                    MIT license text; third-party exceptions in "License"
 firmware/
-  90hx/                   RP2350B PWMVID injection firmware (board.h / pwmvid.c / boards/ / CMakeLists.txt)
+  90hx/                   RP2350B PWMVID injection firmware (board.h / pwmvid.c / boards/ / CMakeLists.txt);
+                          the same binary carries the rail-trigger commands (a / q / Q) used by scripts/fix90
+  90hx/dist/             ready UF2 images (RP2350B vendor board, Pico 2) + SHA256SUMS + README
 scripts/
   glitch/pico_vid.py      serial client and calibration flow (record-v0 / calibrate / servo / glitch / runt / fb-inject …)
   glitch/ga102_classify.py read-only goldilocks window decision (DSOV / CRC / PLM / link)
@@ -20,6 +22,8 @@ scripts/
   glitch/dl_probe.py      root port DLActive observation (hold / k / m)
   glitch/open_drain_check.py DLActive acceptance during 1V8 droop (needs a multimeter)
   glitch/pex_check.py     PEX_DVDD (GP5) static injection check
+  fix90/                  OTP repair tool: glitch bootstrap -> golden window -> pretest -> verified burn
+                          -> cold-boot permanence check; CLI `python -m fix90.cli` (plans / classify / dry-run / campaign)
   scan/ga102_row_dump.py  read-only fuse dump of a GA102; other GA10x dies are refused by PTOP topology (768 rows + 72 shadow + full fuse window + gate/PLM/topology)
   scan/ga102_capability.py human-readable defective / disabled / fuse-max report, per unit and whole card
   fuse/ga102_fuse_map.py  parse dev_fuse.h → register/PLM/alias table (offline)
@@ -28,7 +32,8 @@ artifacts/
   90hx/                   scan data and experiment logs of one stock 90HX (sweep / runt_sweep / fb_sweep / attempts)
   ga102_ref/              reference card data (3080×2 with different floorsweep, 3090, 3080Ti; plus one shadow-only 3080Ti)
   maps/                   dev_fuse.h parse output
-docs/                     analysis docs, field map, FF decode table, glitch points, injector (90hx-pico2-injector) and goldilocks experiments (90hx-goldilocks), images (img/)
+docs/                     analysis docs, field map, FF decode table, glitch points, injector (90hx-pico2-injector), goldilocks
+                          experiments (90hx-goldilocks), fix90 operator manual (fix90-ru.md, RU), images (img/)
 tools/                    vendor RM register read/write tools (rm_reg / rm_batch2)
 vendor/
   hwref/ampere/ga102/    NVIDIA driver header file (dev_fuse.h: registers, field widths, OTP alias table)
@@ -69,6 +74,26 @@ python3 scripts/glitch/pico_vid.py calibrate --v0 <counts> --persist
 python3 scripts/glitch/campaign.py --stock-ccr <ccr> --log attempts.jsonl   # dry-run by default
 python3 -m unittest discover -s scripts/glitch/tests -v
 ```
+
+## fix90: repair a 90HX whose SPARE_4 fuse field is poisoned
+
+`scripts/fix90` (operator manual: `docs/fix90-ru.md`, RU) is a separate tool for cards that no
+longer boot because earlier burns left `SPARE_FUSES_4` with a non-stock value. It carries over
+the practices of the GA100 `cmp-unlocker` work and uses the rail-trigger glitcher of
+`firmware/90hx` (commands `a` / `q` / `Q`; REFIN pull-down through an external transistor —
+no R972 removal, PWMVID not wired):
+
+```sh
+cd scripts
+python -m fix90.cli plans                                   # burn plans, rows, prohibitions
+python -m fix90.cli dry-run --plan row200                   # whole flow on the simulator, no hardware
+sudo python3 -m fix90.cli classify --bdf 0000:01:00.0       # read-only register classification
+sudo python3 -m fix90.cli campaign --plan row200 --bdf 0000:01:00.0 --port /dev/ttyACM0 \
+     --uuid GPU-... --execute                               # hunt -> golden -> pretest -> burn -> permanence
+```
+
+Without `--execute` nothing is programmed and BAR0 stays read-only. The tool is tested on the
+simulator only (62 tests); no shot has been fired on real hardware with this build.
 
 ## Hazard warning
 

@@ -34,6 +34,11 @@ if(DEFINED PIN_NVVDD_ADC)
     target_compile_definitions(pwmvid PRIVATE PIN_NVVDD_ADC=${PIN_NVVDD_ADC})
     message(STATUS "ADC pin override: PIN_NVVDD_ADC=${PIN_NVVDD_ADC}")
 endif()
+# Second rail sense for the rail-edge trigger (default GP27 / GP43).
+if(DEFINED PIN_MSVDD_ADC)
+    target_compile_definitions(pwmvid PRIVATE PIN_MSVDD_ADC=${PIN_MSVDD_ADC})
+    message(STATUS "ADC pin override: PIN_MSVDD_ADC=${PIN_MSVDD_ADC}")
+endif()
 # 1V8 FB injector polarity: 0 (default) = series diode or N-MOS driven high
 # (active-high), 1 = high-side PNP/P-MOS (active-low).
 set(FB_INJ_ACTIVE_LOW 0 CACHE STRING "FB injector active-low: 0=series diode/N-MOS (bench), 1=high-side PNP/P-MOS")

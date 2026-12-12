@@ -28,6 +28,17 @@
 // exclusive.  High = on; high-Z at power-up = off (board 10k pulldown).
 #define PIN_CROWBAR    5
 
+// Rail-edge trigger.  Pull-down accompaniments for the VRM reference pins and a
+// read-only sense of the card's PEX_RST* (never driven by the firmware):
+//   PIN_NVVDD_PD   gate of a logic-level N-MOS, drain -> R_pd -> U812 pin 1 REFIN (NVVDD)
+//   PIN_MSVDD_PD   gate of a logic-level N-MOS, drain -> R_pd -> U503 pin 1 REFIN (MSVDD)
+//                  high = pull-down on, high-Z = off (gate pull-down on the board)
+//   PIN_PEX_SENSE  PEX_RST* of the card through 10k, input only
+//   PIN_MSVDD_ADC  TP513 (GPU_MSVDD_SENSE) through 1k, like PIN_NVVDD_ADC
+#define PIN_NVVDD_PD   6
+#define PIN_MSVDD_PD   7
+#define PIN_PEX_SENSE  8
+
 // I2C to the VRM (external pull-ups; read-only).  Hardware I2C pins on the
 // same controller (i2c0 or i2c1):
 //   i2c0: SDA = GP % 4 == 0 (0, 4, 8, ...),  SCL = GP % 4 == 1 (1, 5, 9, ...)
@@ -50,24 +61,54 @@
 #ifndef PIN_NVVDD_ADC
 #define PIN_NVVDD_ADC  26
 #endif
+#ifndef PIN_MSVDD_ADC
+#define PIN_MSVDD_ADC  27
+#endif
 #else
 #define NVVDD_ADC_BASE 40
 #define PIN_MAX        47
 #ifndef PIN_NVVDD_ADC
 #define PIN_NVVDD_ADC  42
 #endif
+#ifndef PIN_MSVDD_ADC
+#define PIN_MSVDD_ADC  43
+#endif
 #endif
 
 #define NVVDD_ADC_CH (PIN_NVVDD_ADC - NVVDD_ADC_BASE)
+#define MSVDD_ADC_CH (PIN_MSVDD_ADC - NVVDD_ADC_BASE)
 
 #if PIN_PWMVID_OUT > PIN_MAX || PIN_PEX_RST > PIN_MAX || \
     PIN_NVVDD_ADC > PIN_MAX || PIN_GPU_PWM_IN > PIN_MAX || \
     PIN_I2C_SDA > PIN_MAX || PIN_I2C_SCL > PIN_MAX || PIN_FB_INJ > PIN_MAX || \
-    PIN_CROWBAR > PIN_MAX
+    PIN_CROWBAR > PIN_MAX || PIN_NVVDD_PD > PIN_MAX || PIN_MSVDD_PD > PIN_MAX || \
+    PIN_PEX_SENSE > PIN_MAX || PIN_MSVDD_ADC > PIN_MAX
 #error "pin outside the package's GPIO range"
 #endif
-#if PIN_NVVDD_ADC < NVVDD_ADC_BASE || PIN_NVVDD_ADC > NVVDD_ADC_BASE + 7
-#error "PIN_NVVDD_ADC must be an ADC pin for this package"
+#if PIN_NVVDD_ADC < NVVDD_ADC_BASE || PIN_NVVDD_ADC > NVVDD_ADC_BASE + 7 || \
+    PIN_MSVDD_ADC < NVVDD_ADC_BASE || PIN_MSVDD_ADC > NVVDD_ADC_BASE + 7
+#error "PIN_NVVDD_ADC and PIN_MSVDD_ADC must be ADC pins for this package"
+#endif
+#if PIN_NVVDD_PD == PIN_MSVDD_PD || PIN_NVVDD_PD == PIN_PEX_SENSE || \
+    PIN_NVVDD_PD == PIN_MSVDD_ADC || PIN_MSVDD_PD == PIN_PEX_SENSE || \
+    PIN_MSVDD_PD == PIN_MSVDD_ADC || PIN_PEX_SENSE == PIN_MSVDD_ADC || \
+    PIN_NVVDD_ADC == PIN_MSVDD_ADC || \
+    PIN_NVVDD_PD == PIN_PWMVID_OUT || PIN_NVVDD_PD == PIN_PEX_RST || \
+    PIN_NVVDD_PD == PIN_NVVDD_ADC || PIN_NVVDD_PD == PIN_GPU_PWM_IN || \
+    PIN_NVVDD_PD == PIN_I2C_SDA || PIN_NVVDD_PD == PIN_I2C_SCL || \
+    PIN_NVVDD_PD == PIN_FB_INJ || \
+    PIN_MSVDD_PD == PIN_PWMVID_OUT || PIN_MSVDD_PD == PIN_PEX_RST || \
+    PIN_MSVDD_PD == PIN_NVVDD_ADC || PIN_MSVDD_PD == PIN_GPU_PWM_IN || \
+    PIN_MSVDD_PD == PIN_I2C_SDA || PIN_MSVDD_PD == PIN_I2C_SCL || \
+    PIN_MSVDD_PD == PIN_FB_INJ || \
+    PIN_PEX_SENSE == PIN_PWMVID_OUT || PIN_PEX_SENSE == PIN_PEX_RST || \
+    PIN_PEX_SENSE == PIN_NVVDD_ADC || PIN_PEX_SENSE == PIN_GPU_PWM_IN || \
+    PIN_PEX_SENSE == PIN_I2C_SDA || PIN_PEX_SENSE == PIN_I2C_SCL || \
+    PIN_PEX_SENSE == PIN_FB_INJ || \
+    PIN_MSVDD_ADC == PIN_PWMVID_OUT || PIN_MSVDD_ADC == PIN_PEX_RST || \
+    PIN_MSVDD_ADC == PIN_GPU_PWM_IN || PIN_MSVDD_ADC == PIN_I2C_SDA || \
+    PIN_MSVDD_ADC == PIN_I2C_SCL || PIN_MSVDD_ADC == PIN_FB_INJ
+#error "pin conflict: rail trigger pins"
 #endif
 #if (PIN_I2C_SDA % 4) != 0 && (PIN_I2C_SDA % 4) != 2
 #error "PIN_I2C_SDA must be a hardware I2C SDA pin (GP % 4 == 0 for i2c0, GP % 4 == 2 for i2c1)"

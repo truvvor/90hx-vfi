@@ -1,0 +1,6 @@
+build/
+build-*/
+dist/**/*.elf
+dist/**/*.elf.map
+dist/**/*.hex
+.vscode/

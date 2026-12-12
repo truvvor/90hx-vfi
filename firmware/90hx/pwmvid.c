@@ -33,8 +33,16 @@
 //   w                             persist current CCR as stock_ccr
 //   y                             dump the last glitch ADC capture (t=0 aligned)
 //   b                             reboot into BOOTSEL
+//   a <src> <thr_mv> <delay_us> <width_us> <count> <gap_us> <post_us> <mask> [dip_ccr]
+//                                 arm the rail-edge trigger (one shot)
+//   q                             disarm the rail-edge trigger
+//   Q 1 [n] | Q 0                 keep (n armed boots) / clear auto-arm in the flash slot
 //
-// Timing: t = 0 is the PEX_RST release edge.  The dip train starts at
+// Rail-edge trigger (section below): t = 0 is the sample where the chosen
+// rail (0 = NVVDD, 1 = MSVDD) rises through thr_mv, i.e. a cold power-on.
+// The result line is kept in RAM and returned by 'v'.
+//
+// Timing (glitch): t = 0 is the PEX_RST release edge.  The dip train starts at
 // -delay_us; each pulse is pw_us low and gap_us high.  A duty step writes the
 // PWM compare level immediately, so its edge lands within the current or next
 // period (<= 1.48 us at 675.7 kHz); pw/gap below ~5 us are not representable
@@ -63,14 +71,25 @@
 
 #define STOCK_SLOT_OFFSET (PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE)
 #define STOCK_MAGIC       0x31544948u  // "HIT1"
-#define STOCK_VERSION     1u
+#define STOCK_VERSION_V1  1u           // upstream slot: stock CCR only
+#define STOCK_VERSION     2u           // + rail trigger auto-arm
+
+// Arguments of 'a' in order; also the layout of slot.rail[].
+typedef struct {
+    uint16_t src, thr_mv, delay_us, width_us, count, gap_us, post_us, mask, dip;
+} rail_cfg_t;
 
 typedef struct {
     uint32_t magic;
     uint16_t version;
     uint16_t ccr;
     uint32_t sum;
+    uint16_t auto_arm;                  // version 2: arm the trigger at boot
+    uint16_t auto_left;                 // version 2: armed boots left
+    uint16_t rail[9];                   // rail_cfg_t, see RAIL_ARGS
 } stock_slot_t;
+
+static bool rail_cfg_valid(const rail_cfg_t *c);
 
 typedef enum { ACT_CCR, ACT_RST_LOW, ACT_RST_REL } act_t;
 typedef struct {
@@ -112,7 +131,7 @@ static void pwm_out_init(uint16_t ccr) {
     cur_ccr = ccr;
 }
 
-static void pwm_set(uint16_t ccr) {
+static void __not_in_flash_func(pwm_set)(uint16_t ccr) {
     if (ccr < CCR_MIN) ccr = CCR_MIN;
     if (ccr > CCR_MAX) ccr = CCR_MAX;
     pwm_set_chan_level(pwm_slice, pwm_chan, ccr);
@@ -445,7 +464,7 @@ static void cyc_init(void) {
     cyc_hi = 0;
 }
 
-static uint32_t cyc_now(void) {
+static uint32_t __not_in_flash_func(cyc_now)(void) {
     uint16_t v = (uint16_t)pwm_get_counter(CYC_SLICE);
     if (v < cyc_last) cyc_hi += 0x10000u;
     cyc_last = v;
@@ -456,7 +475,7 @@ static uint32_t cyc_now(void) {
 // the caller's edge write and the return is just before the next one, so the
 // measurement is the wait plus a few cycles of loop overhead; the edge-to-edge
 // interval adds the next GPIO write's latency on top.
-static uint32_t cyc_wait_ns(uint32_t ns) {
+static uint32_t __not_in_flash_func(cyc_wait_ns)(uint32_t ns) {
     uint32_t t0 = cyc_now();
     if (ns) {
         uint32_t cycles =
@@ -489,26 +508,70 @@ static uint32_t adc_avg_ms(uint32_t ms, uint32_t *n_out) {
 }
 
 // ------------------------------------------------------- stock calibration
+static bool stock_auto;            // the slot asks for an armed boot
+static uint16_t stock_left;        // armed boots left
+static rail_cfg_t stock_rail;
+
+static stock_slot_t slot_build(uint16_t ccr, uint16_t auto_arm, uint16_t auto_left,
+                               const rail_cfg_t *rail) {
+    stock_slot_t s;
+    memset(&s, 0, sizeof s);
+    s.magic = STOCK_MAGIC;
+    s.version = STOCK_VERSION;
+    s.ccr = ccr;
+    s.auto_arm = auto_arm;
+    s.auto_left = auto_left;
+    if (rail) {
+        const uint16_t *f = (const uint16_t *)rail;
+        for (size_t i = 0; i < sizeof *rail / sizeof *f; i++) s.rail[i] = f[i];
+    }
+    s.sum = s.magic + s.version + s.ccr + s.auto_arm + s.auto_left;
+    for (size_t i = 0; i < sizeof s.rail / sizeof s.rail[0]; i++) s.sum += s.rail[i];
+    return s;
+}
+
+static bool slot_matches(const stock_slot_t *s, const stock_slot_t *want) {
+    if (s->magic != want->magic || s->version != want->version ||
+        s->ccr != want->ccr || s->sum != want->sum ||
+        s->auto_arm != want->auto_arm || s->auto_left != want->auto_left) return false;
+    for (size_t i = 0; i < sizeof s->rail / sizeof s->rail[0]; i++)
+        if (s->rail[i] != want->rail[i]) return false;
+    return true;
+}
+
+// A v1 image (upstream: stock CCR only) stays valid and is read unchanged.
 static void stock_load(void) {
     const stock_slot_t *s = (const stock_slot_t *)(XIP_BASE + STOCK_SLOT_OFFSET);
     stock_valid = false;
-    if (s->magic == STOCK_MAGIC && s->version == STOCK_VERSION &&
-        s->ccr >= CCR_MIN && s->ccr <= CCR_MAX &&
-        s->sum == s->magic + s->version + s->ccr) {
-        stock_ccr = s->ccr;
-        stock_valid = true;
+    stock_auto = false;
+    stock_left = 0;
+    memset(&stock_rail, 0, sizeof stock_rail);
+    if (s->magic != STOCK_MAGIC || s->ccr < CCR_MIN || s->ccr > CCR_MAX) return;
+    if (s->version == STOCK_VERSION_V1) {
+        if (s->sum == s->magic + s->version + s->ccr) {
+            stock_ccr = s->ccr;
+            stock_valid = true;
+        }
+        return;
+    }
+    if (s->version != STOCK_VERSION || s->auto_arm > 1u) return;
+    rail_cfg_t rail;
+    uint16_t *f = (uint16_t *)&rail;
+    for (size_t i = 0; i < sizeof rail / sizeof *f; i++) f[i] = s->rail[i];
+    if (s->auto_arm == 1u && (!rail_cfg_valid(&rail) || s->auto_left == 0u)) return;
+    stock_slot_t want = slot_build(s->ccr, s->auto_arm, s->auto_left, s->auto_arm ? &rail : NULL);
+    if (s->sum != want.sum) return;
+    stock_ccr = s->ccr;
+    stock_valid = true;
+    if (s->auto_arm == 1u) {
+        stock_auto = true;
+        stock_left = s->auto_left;
+        stock_rail = rail;
     }
 }
 
 // Read the slot back through XIP.  flash_range_erase/program flush the XIP
 // cache before returning, so these reads see what flash holds now.
-static bool stock_written_ok(uint16_t ccr) {
-    const stock_slot_t *s = (const stock_slot_t *)(XIP_BASE + STOCK_SLOT_OFFSET);
-    return s->magic == STOCK_MAGIC && s->version == STOCK_VERSION &&
-           s->ccr == ccr &&
-           s->sum == (uint32_t)(STOCK_MAGIC + STOCK_VERSION + ccr);
-}
-
 static bool stock_erased_ok(void) {
     const uint8_t *p = (const uint8_t *)(XIP_BASE + STOCK_SLOT_OFFSET);
     for (size_t i = 0; i < sizeof(stock_slot_t); i++)
@@ -516,20 +579,19 @@ static bool stock_erased_ok(void) {
     return true;
 }
 
-static bool stock_save(uint16_t ccr) {
+// Runs with interrupts off while XIP is unusable, so it lives in RAM.
+static bool __not_in_flash_func(stock_save)(const stock_slot_t *want) {
     uint8_t page[FLASH_PAGE_SIZE];
     memset(page, 0, sizeof page);
-    stock_slot_t s = { STOCK_MAGIC, STOCK_VERSION, ccr,
-                       STOCK_MAGIC + STOCK_VERSION + ccr };
-    memcpy(page, &s, sizeof s);
+    memcpy(page, want, sizeof *want);
     uint32_t ints = save_and_disable_interrupts();
     flash_range_erase(STOCK_SLOT_OFFSET, FLASH_SECTOR_SIZE);
     flash_range_program(STOCK_SLOT_OFFSET, page, FLASH_PAGE_SIZE);
     restore_interrupts(ints);
-    return stock_written_ok(ccr);
+    return slot_matches((const stock_slot_t *)(XIP_BASE + STOCK_SLOT_OFFSET), want);
 }
 
-static bool stock_erase(void) {
+static bool __not_in_flash_func(stock_erase)(void) {
     uint32_t ints = save_and_disable_interrupts();
     flash_range_erase(STOCK_SLOT_OFFSET, FLASH_SECTOR_SIZE);
     restore_interrupts(ints);
@@ -558,6 +620,8 @@ static uint64_t trace_t_start;
 static bool trace_ok;
 static bool trace_valid;
 static bool trace_overflow;
+static uint32_t trace_pre = TRACE_PRE;    // samples printed before t0
+static uint32_t trace_post = TRACE_POST;  // samples printed after t0
 
 static uint32_t trace_remaining(void) {
     return dma_channel_hw_addr(trace_dma)->transfer_count &
@@ -618,9 +682,347 @@ static void trace_end(void) {
     trace_ok = false;
 }
 
+// ------------------------------------------------------- rail-edge trigger
+// 'a' arms a one-shot that waits for a rail to rise through a threshold, so
+// the dip lands on the cold power-on path where the GA10x boot ROM really
+// senses the fuses (a warm PEX_RST release does not run that path).
+//
+// Actuators, selected by mask bits (OR):
+//   bit0  GP6 -> gate of a logic-level N-MOS, drain -> R_pd -> U812 pin 1 REFIN (NVVDD)
+//   bit1  GP7 -> gate of a logic-level N-MOS, drain -> R_pd -> U503 pin 1 REFIN (MSVDD)
+//   bit2  PWMVID dip to the optional 9th argument (default CCR_MIN)
+// The pull-down pins are high-Z (FET off) at power-up and after every shot.
+//
+// While armed the ADC capture ring runs free and the main loop, which then
+// does not sleep, examines every new sample: the crossing is seen within one
+// or two samples (2 us each).  t = 0 is the crossing sample; after delay_us
+// come count pulses of width_us, gap_us apart; then PEX_RST* (GP8, read-only)
+// is watched for post_us and its first rising edge is reported as pexrel_us.
+//
+// The shot prints nothing: USB is usually down during the power cycle, so the
+// result line is kept in RAM and returned by 'v'.
+//
+// 'Q 1 [n]' stores the armed configuration with an auto-arm flag: the next n
+// boots arm the trigger before stdio is initialised, so a cycle that also
+// removes +5VSB still fires (the RP2350 runs long before the VRM of the
+// card).  A crossing seen more than RAIL_LATE_MAX_US late is not fired.
+#define RAIL_ARGS          8u
+#define RAIL_THR_MIN_MV    100u
+#define RAIL_THR_MAX_MV    1200u
+#define RAIL_DELAY_MAX_US  5000u
+#define RAIL_WIDTH_MIN_US  1u
+#define RAIL_WIDTH_MAX_US  2000u
+#define RAIL_COUNT_MAX     16u
+#define RAIL_GAP_MAX_US    5000u
+#define RAIL_POST_MAX_US   60000u    // post_us is a uint16_t
+#define RAIL_MASK_MIN      1u
+#define RAIL_MASK_MAX      7u
+#define RAIL_PRE_SAMPLES   1500u    // 3 ms of rail before the trigger sample
+#define RAIL_POST_SAMPLES  8192u    // cap: half the ring after the trigger
+#define RAIL_BACK_MAX      1024u    // samples to walk back to the crossing
+#define RAIL_LATE_MAX_US   500u     // detected later than this: not fired
+#define RAIL_AUTO_DEFAULT  20u      // armed boots stored by 'Q 1'
+#define RAIL_AUTO_MAX      1000u
+#define RAIL_USAGE "a <src> <thr_mv> <delay_us> <width_us> <count> <gap_us> <post_us> <mask> [dip_ccr]"
+
+static rail_cfg_t rail_cfg;
+static bool rail_armed;
+static bool rail_fired;              // a result line is waiting in 'v'
+static bool rail_auto_boot;          // this arm came from the flash slot
+static bool rail_auto_skipped;       // boot: the rail was already high
+static bool rail_slot_saved = true;
+static char rail_result[192];
+static uint32_t rail_thr;            // threshold in ADC counts
+static uint32_t rail_seen;           // samples already examined
+static uint32_t rail_floor;          // sample index the capture started at
+
+static const uint16_t rail_lo[RAIL_ARGS] = {
+    0, RAIL_THR_MIN_MV, 0, RAIL_WIDTH_MIN_US, 1, 0, 0, RAIL_MASK_MIN };
+static const uint16_t rail_hi[RAIL_ARGS] = {
+    1, RAIL_THR_MAX_MV, RAIL_DELAY_MAX_US, RAIL_WIDTH_MAX_US, RAIL_COUNT_MAX,
+    RAIL_GAP_MAX_US, RAIL_POST_MAX_US, RAIL_MASK_MAX };
+static const char *const rail_name[RAIL_ARGS] = {
+    "src", "thr", "delay", "width", "count", "gap", "post", "mask" };
+
+static bool rail_cfg_valid(const rail_cfg_t *c) {
+    const uint16_t *f = (const uint16_t *)c;
+    for (size_t i = 0; i < RAIL_ARGS; i++)
+        if (f[i] < rail_lo[i] || f[i] > rail_hi[i]) return false;
+    return c->dip >= CCR_MIN && c->dip < CCR_MAX;
+}
+
+static uint32_t mv_to_counts(uint32_t mv) {
+    return (mv * 4095u + 1650u) / 3300u;     // 3.3 V reference, as the 'v' mv= field
+}
+
+static uint32_t trace_written(void) {
+    return TRACE_COUNT_INIT - trace_remaining();
+}
+
+// REFIN pull-down actuator: the pin drives the gate of a logic-level N-MOS,
+// drain -> R_pd -> REFIN.  High = on, high-Z = off; the gate pull-down on the
+// board keeps the FET off while the Pico is in reset or unpowered.
+static void pd_init(uint pin) {
+    gpio_init(pin);
+    gpio_disable_pulls(pin);
+    gpio_set_drive_strength(pin, GPIO_DRIVE_STRENGTH_12MA);
+    gpio_set_dir(pin, GPIO_IN);
+}
+
+static inline void pd_set(uint pin, bool on) {
+    if (on) {
+        gpio_put(pin, 1);
+        gpio_set_dir(pin, GPIO_OUT);
+    } else {
+        gpio_set_dir(pin, GPIO_IN);
+        gpio_disable_pulls(pin);
+    }
+}
+
+// PEX_RST* of the card through 10k: an input only, never driven.
+static void pex_sense_init(void) {
+    gpio_init(PIN_PEX_SENSE);
+    gpio_disable_pulls(PIN_PEX_SENSE);
+    gpio_set_dir(PIN_PEX_SENSE, GPIO_IN);
+}
+
+// Free-running capture on one rail; only samples written from now on are
+// trigger candidates.
+static bool rail_start_capture(uint ch) {
+    adc_run(false);
+    adc_fifo_drain();
+    adc_select_input(ch);
+    trace_pre = RAIL_PRE_SAMPLES;
+    trace_post = RAIL_POST_SAMPLES;
+    if (!trace_begin()) return false;
+    rail_floor = rail_seen = trace_written();
+    return true;
+}
+
+static void rail_stop_capture(void) {
+    trace_end();
+    adc_select_input(NVVDD_ADC_CH);
+}
+
+// 0 = armed, 1 = the rail is already above the threshold, 2 = no capture.
+static int rail_arm(const rail_cfg_t *c, bool automatic) {
+    uint ch = c->src ? MSVDD_ADC_CH : NVVDD_ADC_CH;
+    uint32_t thr = mv_to_counts(c->thr_mv);
+    adc_run(false);
+    adc_select_input(ch);
+    uint32_t now = adc_avg_ms(5, NULL);
+    if (now >= thr) {
+        adc_select_input(NVVDD_ADC_CH);
+        return 1;
+    }
+    if (!rail_start_capture(ch)) {
+        adc_select_input(NVVDD_ADC_CH);
+        return 2;
+    }
+    rail_cfg = *c;
+    rail_thr = thr;
+    rail_auto_boot = automatic;
+    rail_armed = true;
+    return 0;
+}
+
+static void __not_in_flash_func(rail_actuators)(bool on) {
+    if (rail_cfg.mask & 1u) pd_set(PIN_NVVDD_PD, on);
+    if (rail_cfg.mask & 2u) pd_set(PIN_MSVDD_PD, on);
+    if (rail_cfg.mask & 4u) pwm_set(on ? rail_cfg.dip : (uint16_t)cur_ccr);
+}
+
+// The timed part, in RAM: delay, pulse train, then the PEX_RST* watch.
+// Returns the time of the first rising PEX_RST* edge after t_trig (0 = none).
+static uint32_t __not_in_flash_func(rail_pulse)(uint32_t t_trig, uint32_t *lat_us,
+                                                uint32_t *pex0) {
+    const rail_cfg_t *c = &rail_cfg;
+    *pex0 = gpio_get(PIN_PEX_SENSE) ? 1u : 0u;
+    cyc_wait_ns((uint32_t)c->delay_us * 1000u);
+    *lat_us = time_us_32() - t_trig;         // detection to the first actuator edge
+    for (uint32_t p = 0; p < c->count; p++) {
+        rail_actuators(true);
+        cyc_wait_ns((uint32_t)c->width_us * 1000u);
+        rail_actuators(false);
+        if (p + 1u < c->count) cyc_wait_ns((uint32_t)c->gap_us * 1000u);
+    }
+    uint32_t t_end = time_us_32();
+    uint32_t t_rel = 0, prev = *pex0;
+    while (time_us_32() - t_end < c->post_us) {
+        uint32_t lvl = gpio_get(PIN_PEX_SENSE) ? 1u : 0u;
+        if (lvl && !prev && !t_rel) t_rel = time_us_32() - t_trig;
+        prev = lvl;
+    }
+    return t_rel;
+}
+
+static void rail_fire(uint32_t idx) {
+    rail_armed = false;
+    const rail_cfg_t *c = &rail_cfg;
+    // t0 for 'y' and for the lateness: the first sample at or above the threshold
+    uint32_t k = idx, n = 0;
+    while (k > rail_floor && n < RAIL_BACK_MAX &&
+           (trace_buf[(k - 1u) & TRACE_MASK] & 0xFFFu) >= rail_thr) {
+        k--;
+        n++;
+    }
+    bool found = n < RAIL_BACK_MAX && k > rail_floor;
+    uint32_t t_trig = time_us_32();
+    uint32_t lat_us = 0, pex0 = 0, t_rel = 0;
+    bool fired = found && (idx + 1u - k) * 2000u <= RAIL_LATE_MAX_US * 1000u;
+    if (fired) {
+        t_rel = rail_pulse(t_trig, &lat_us, &pex0);
+    } else {
+        pex0 = gpio_get(PIN_PEX_SENSE) ? 1u : 0u;
+    }
+    rail_actuators(false);
+    trace_t0 = found ? k : idx;
+    trace_post = c->post_us / 2u + 2000u;
+    if (trace_post > RAIL_POST_SAMPLES) trace_post = RAIL_POST_SAMPLES;
+    rail_stop_capture();
+    uint32_t late_us = found ? (uint32_t)((uint64_t)(idx + 1u - k) * trace_sample_ns / 1000u)
+                             : 999999u;
+    snprintf(rail_result, sizeof rail_result,
+             "src=%u thr=%u delay=%u width=%u count=%u gap=%u post=%u mask=%u trig=%lu "
+             "lat_us=%lu late_us=%lu pex0=%lu pexrel_us=%ld trace=%s skipped=%u",
+             rail_cfg.src, rail_cfg.thr_mv, rail_cfg.delay_us, rail_cfg.width_us,
+             rail_cfg.count, rail_cfg.gap_us, rail_cfg.post_us, rail_cfg.mask,
+             (unsigned long)rail_thr, (unsigned long)lat_us, (unsigned long)late_us,
+             (unsigned long)pex0, (long)(fired && t_rel ? (int32_t)t_rel : -1),
+             trace_valid ? "ok" : "off", fired ? 0u : 1u);
+    rail_fired = true;
+    // An armed boot from the slot is spent by a fired shot only.
+    if (fired && rail_auto_boot) {
+        rail_auto_boot = false;
+        if (stock_left) stock_left--;
+        stock_auto = stock_left != 0;
+        stock_slot_t want = slot_build(stock_ccr, stock_auto ? 1u : 0u, stock_left,
+                                       stock_auto ? &rail_cfg : NULL);
+        rail_slot_saved = stock_save(&want);
+    }
+}
+
+// Called from the main loop for every new sample while armed.
+static void rail_poll(void) {
+    if (!trace_ok) {
+        rail_armed = false;
+        return;
+    }
+    uint32_t now = trace_written();
+    if (now == rail_seen) return;
+    rail_seen = now;
+    uint32_t idx = now - 1u;
+    if ((trace_buf[idx & TRACE_MASK] & 0xFFFu) < rail_thr) return;
+    rail_fire(idx);
+}
+
+static void cmd_rail_arm(char *line) {
+    long v[9] = { 0 };
+    int got = sscanf(line + 1, "%ld %ld %ld %ld %ld %ld %ld %ld %ld",
+                     &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8]);
+    if (got < (int)RAIL_ARGS) {
+        printf("err usage " RAIL_USAGE "\n");
+        return;
+    }
+    rail_cfg_t c;
+    uint16_t *f = (uint16_t *)&c;
+    for (size_t i = 0; i < RAIL_ARGS; i++) {
+        if (v[i] < (long)rail_lo[i] || v[i] > (long)rail_hi[i]) {
+            printf("err %s-range %u..%u\n", rail_name[i], rail_lo[i], rail_hi[i]);
+            return;
+        }
+        f[i] = (uint16_t)v[i];
+    }
+    if (got > (int)RAIL_ARGS && (v[RAIL_ARGS] < (long)CCR_MIN || v[RAIL_ARGS] >= (long)CCR_MAX)) {
+        printf("err dip-range %u..%u\n", CCR_MIN, CCR_MAX - 1u);
+        return;
+    }
+    c.dip = got > (int)RAIL_ARGS ? (uint16_t)v[RAIL_ARGS] : (uint16_t)CCR_MIN;
+    if (rail_armed) {
+        printf("err already-armed\n");
+        return;
+    }
+    if (!stock_valid) {
+        printf("err calib-mode (store a stock CCR with 'w' first)\n");
+        return;
+    }
+    int rc = rail_arm(&c, false);
+    if (rc == 1) {
+        printf("err rail-already-high (src=%u reads above thr_mv=%u; power the card off first)\n",
+               c.src, c.thr_mv);
+        return;
+    }
+    if (rc != 0) {
+        printf("err no-capture (DMA unavailable)\n");
+        return;
+    }
+    rail_fired = false;
+    printf("rail armed src=%u thr_mv=%u delay=%u width=%u count=%u gap=%u post=%u mask=%u dip=%u\n",
+           c.src, c.thr_mv, c.delay_us, c.width_us, c.count, c.gap_us, c.post_us, c.mask, c.dip);
+    printf("ok\n");
+}
+
+static void cmd_rail_disarm(void) {
+    if (!rail_armed) {
+        printf("err not-armed\n");
+        return;
+    }
+    rail_armed = false;
+    rail_stop_capture();
+    printf("rail disarmed\nok\n");
+}
+
+// 'Q 1 [n]': store the armed configuration as an auto-arm for n boots.
+// 'Q 0': clear it.  Without it a cycle that also removes +5VSB finds the
+// Pico disarmed when the rail rises.
+static void cmd_rail_persist(char *line) {
+    long on = 0, n = RAIL_AUTO_DEFAULT;
+    int got = sscanf(line + 1, "%ld %ld", &on, &n);
+    if (got < 1 || (on != 0 && on != 1)) {
+        printf("err usage Q 1 [n] | Q 0\n");
+        return;
+    }
+    if (!stock_valid) {
+        printf("err calib-mode (store a stock CCR with 'w' first)\n");
+        return;
+    }
+    stock_slot_t want;
+    if (on) {
+        if (!rail_armed) {
+            printf("err not-armed (arm with 'a' first)\n");
+            return;
+        }
+        if (n < 1) n = 1;
+        if (n > (long)RAIL_AUTO_MAX) n = RAIL_AUTO_MAX;
+        want = slot_build(stock_ccr, 1u, (uint16_t)n, &rail_cfg);
+    } else {
+        want = slot_build(stock_ccr, 0u, 0u, NULL);
+    }
+    if (!stock_save(&want)) {
+        rail_slot_saved = false;
+        printf("err stock-write-failed\n");
+        return;
+    }
+    rail_slot_saved = true;
+    stock_auto = on != 0;
+    stock_left = want.auto_left;
+    stock_rail = rail_cfg;
+    printf("slot auto=%u left=%u ccr=%u src=%u thr_mv=%u delay=%u width=%u count=%u gap=%u "
+           "post=%u mask=%u dip=%u\n",
+           stock_auto ? 1u : 0u, stock_left, stock_ccr, rail_cfg.src, rail_cfg.thr_mv,
+           rail_cfg.delay_us, rail_cfg.width_us, rail_cfg.count, rail_cfg.gap_us,
+           rail_cfg.post_us, rail_cfg.mask, rail_cfg.dip);
+    printf("ok\n");
+}
+
 // ------------------------------------------------------------- commands
 static void cmd_status(void) {
     uint32_t mv = last_adc * 3300u / 4095u;
+    uint32_t now = last_adc;
+    if (trace_ok) {                       // live sample while a capture runs
+        uint32_t w = trace_written();
+        if (w) now = trace_buf[(w - 1u) & TRACE_MASK] & 0xFFFu;
+    }
     printf("pwmvid clk=%luMHz mode=%s wrap=%u ",
            (unsigned long)(clock_get_hz(clk_sys) / 1000000u),
            calib_mode ? "calib" : "normal", PWM_WRAP);
@@ -629,6 +1031,11 @@ static void cmd_status(void) {
            (unsigned long)last_adc, (unsigned long)mv,
            stock_ccr, stock_valid ? "valid" : "none",
            rst_held ? "low" : "hz");
+    printf(" armed=%u fired=%u auto=%u left=%u now=%lu\n",
+           rail_armed ? 1u : 0u, rail_fired ? 1u : 0u, stock_auto ? 1u : 0u,
+           stock_left, (unsigned long)now);
+    if (stock_auto && !rail_slot_saved) printf("slot-flash-stale\n");
+    if (rail_fired) printf("rail %s\n", rail_result);
     printf("ok\n");
 }
 
@@ -762,7 +1169,9 @@ static void cmd_pulse(void) {
 }
 
 static void cmd_persist(void) {
-    if (!stock_save(cur_ccr)) {
+    stock_slot_t want = slot_build(cur_ccr, stock_auto ? 1u : 0u, stock_left,
+                                   stock_auto ? &stock_rail : NULL);
+    if (!stock_save(&want)) {
         // Slot did not read back as programmed: stay in the current mode and
         // leave PEX_RST untouched.
         printf("err stock-write-failed\n");
@@ -799,6 +1208,8 @@ static void cmd_erase(void) {
     calib_mode = true;
     stock_valid = false;
     stock_ccr = 0;
+    stock_auto = false;
+    stock_left = 0;
     printf("stock erased; calib prepared ");
     print_duty();
     printf(" rst=low\nok\n");
@@ -859,6 +1270,8 @@ static void cmd_glitch(char *line) {
     // GPU boot at the dip voltage.  Persist a stock CCR and reboot to normal
     // mode before using `g` on a live card.
     bool may_release = !calib_mode;
+    trace_pre = TRACE_PRE;
+    trace_post = TRACE_POST;
     bool tracing = trace_begin();
     if (!tracing) trace_valid = false;  // no stale capture
     uint64_t t0 = time_us_64() - (uint64_t)(int64_t)st[0].t_us;
@@ -931,7 +1344,7 @@ static void cmd_runt(char *line) {
 
 static void cmd_trace(void) {
     if (!trace_valid) {
-        printf("err no-glitch-capture (run 'g' first)\n");
+        printf("err no-glitch-capture (run 'g', or arm with 'a' and power-cycle)\n");
         return;
     }
     // Absolute index k is stored at trace_buf[k & TRACE_MASK].  Clamp the
@@ -946,9 +1359,9 @@ static void cmd_trace(void) {
                (unsigned long)newest);
         return;
     }
-    uint32_t first = trace_t0 > TRACE_PRE ? trace_t0 - TRACE_PRE : 0;
+    uint32_t first = trace_t0 > trace_pre ? trace_t0 - trace_pre : 0;
     if (first < oldest) first = oldest;
-    uint32_t last = trace_t0 + TRACE_POST;
+    uint32_t last = trace_t0 + trace_post;
     if (last > newest) last = newest;
     if (last < first) {
         printf("err capture-window-lost (t0=%lu oldest=%lu newest=%lu)\n",
@@ -977,7 +1390,13 @@ static void cmd_bootsel(void) {
     reset_usb_boot(0, 0);
 }
 
+static bool armed_blocks(char c);
+
 static void dispatch(char *line) {
+    if (rail_armed && armed_blocks(line[0])) {
+        printf("err armed (q disarms first)\n");
+        return;
+    }
     switch (line[0]) {
     case 'v': cmd_status(); break;
     case 'd': cmd_duty(line); break;
@@ -998,8 +1417,18 @@ static void dispatch(char *line) {
     case 'w': cmd_persist(); break;
     case 'y': cmd_trace(); break;
     case 'b': cmd_bootsel(); break;
+    case 'a': cmd_rail_arm(line); break;
+    case 'q': cmd_rail_disarm(); break;
+    case 'Q': cmd_rail_persist(line); break;
     default:  printf("err unknown\n"); break;
     }
+}
+
+// While the trigger is armed the ADC and the PWM level belong to the shot.
+static bool armed_blocks(char c) {
+    return c == 'd' || c == 's' || c == 'c' || c == 'p' || c == 'e' || c == 'j' ||
+           c == 'J' || c == 'r' || c == 'g' || c == 'z' || c == 'k' || c == 'm' ||
+           c == 'x' || c == 'n' || c == 'w';
 }
 
 int main(void) {
@@ -1012,18 +1441,29 @@ int main(void) {
     card_ctl_init();
     fb_inj_init();
     crow_init();
+    pd_init(PIN_NVVDD_PD);
+    pd_init(PIN_MSVDD_PD);
+    pex_sense_init();
     cyc_init();  // `z` edge schedule runs off the PWM cycle counter
     calib_mode = !stock_valid;
     if (calib_mode) rst_low();  // no slot: hold the card in reset until J
     adc_setup();
     last_adc = adc_avg_ms(10, NULL);
 
+    // Armed from the slot before USB: a cycle that removes +5VSB brings the
+    // RP2350 up long before the VRM of the card, so the crossing is still seen.
+    if (stock_valid && stock_auto) rail_auto_skipped = rail_arm(&stock_rail, true) != 0;
+
     stdio_init_all();
     printf("\npwmvid 90hx wrap=%u clk=%luMHz mode=%s stock=%u(%s)\n",
            PWM_WRAP, (unsigned long)(clock_get_hz(clk_sys) / 1000000u),
            calib_mode ? "calib" : "normal", stock_ccr,
            stock_valid ? "flash" : "none");
-    printf("commands: v d s c p e j J r g z k m x n w y b i\n");
+    printf("commands: v d s c p e j J r g z k m x n w y b i a q Q\n");
+    if (rail_armed)
+        printf("rail trigger armed from flash (left=%u src=%u thr_mv=%u): q disarms\n",
+               stock_left, rail_cfg.src, rail_cfg.thr_mv);
+    if (rail_auto_skipped) printf("auto-arm skipped: rail already high\n");
     if (calib_mode)
         printf("calib: PEX_RST low; 'J' releases for record-v0, 'p' re-arms\n");
 
@@ -1032,7 +1472,8 @@ int main(void) {
     while (true) {
         int ch = getchar_timeout_us(0);
         if (ch == PICO_ERROR_TIMEOUT) {
-            sleep_us(200);
+            if (rail_armed) rail_poll();   // no sleep: every ADC sample is examined
+            else sleep_us(200);
             continue;
         }
         if (ch == '\r' || ch == '\n') {
