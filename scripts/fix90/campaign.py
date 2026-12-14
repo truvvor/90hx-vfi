@@ -353,18 +353,25 @@ class _Reopening:
     def __init__(self, world):
         self.world = world
 
+    def _bar(self):
+        """A mapping opened on first use: on real hardware nothing has opened BAR0
+        before the campaign's first read."""
+        if self.world.bar is None:
+            self.world._open_bar()
+        return self.world.bar
+
     @property
     def label(self):
-        return self.world.bar.label if self.world.bar else "none"
+        return self.world.bar.label if self.world.bar else self._bar().label
 
     def rd32(self, addr):
-        return self.world.bar.rd32(addr)
+        return self._bar().rd32(addr)
 
     def wr32(self, addr, value):
-        self.world.bar.wr32(addr, value)
+        self._bar().wr32(addr, value)
 
     def write_file(self, name, text):
-        self.world.bar.write_file(name, text)
+        self._bar().write_file(name, text)
 
 
 @dataclass

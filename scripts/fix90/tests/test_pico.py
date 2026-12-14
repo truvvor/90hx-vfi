@@ -461,6 +461,13 @@ def test_campaign_opens_a_real_pico_on_first_use():
     lines = []
     w = sim.SimWorld(seed=1, pd="direct")
     assert Campaign(w, pd="direct", log=lines.append)._pico() is w.pico   # the simulator: same object
+    # ... and the same for BAR0: the first classification opens the mapping itself
+    model = sim.SimWorld(seed=1)
+    w = RealWorld("0000:01:00.0", "COMX", "GPU-x", log=lambda s: None)
+    w._open_bar = lambda: setattr(w, "bar", model.bar0()) or w.bar
+    assert w.bar is None
+    reads, v = Campaign(w, log=lambda s: None)._classify()
+    assert v.state == "stock" and w.bar is not None
 
 
 def test_real_world_restores_a_dead_bar_after_a_power_cycle():
