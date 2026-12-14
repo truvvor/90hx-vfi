@@ -8,7 +8,8 @@
     python -m fix90.cli dry-run [--plan row200|iff516] [--seed N] [--iff-reaches-fpf 0|1]
     python -m fix90.cli pretest --plan P --bdf BDF [--uuid U]
     python -m fix90.cli burn --plan P --bdf BDF --uuid U --execute
-    python -m fix90.cli campaign --plan P --bdf BDF --port COMx --uuid U --execute [--rails 1] [--pd direct]
+    python -m fix90.cli campaign --plan P --bdf BDF --port COMx --uuid U --execute [--rails 1] [--pd direct]\
+           [--cycle s3 [--dwell 90] [--stop-file F]]     # who removes the card's power
     python -m fix90.cli pico --port COMx status | store | arm <8 args> | disarm | result | shot | trace
     python -m fix90.cli pico --port COMx auto [N] | autooff     # auto-arm for the next N Pico boots
 
@@ -31,7 +32,7 @@ from fix90 import ga102kf as kf                                # noqa: E402
 from fix90 import iff as iffmod                                # noqa: E402
 from fix90.bar0 import Bar0Error, ReplayBar0, SysfsBar0        # noqa: E402
 from fix90.burn import Burner, Journal                         # noqa: E402
-from fix90.campaign import Campaign, Planner, RealWorld       # noqa: E402
+from fix90.campaign import Campaign, Planner, RealWorld, S3World       # noqa: E402
 from fix90.fuseregs import FuseRegs                            # noqa: E402
 from fix90.pico import Pico, PicoError, RailParams             # noqa: E402
 from fix90.sim import SimWorld                                 # noqa: E402
@@ -195,15 +196,33 @@ def parse_rails(text):
     return tuple(out)
 
 
+def _no_operator(text):
+    """The s3 cycle never needs the operator; a prompt there is a bug that must
+    not hang a detached campaign on stdin."""
+    raise RuntimeError("prompt in --cycle s3: " + text)
+
+
+def _campaign_world(args):
+    if args.cycle == "s3":
+        return S3World(args.bdf, args.port, args.uuid, open_rw=args.execute,
+                       restore_decode=not args.no_restore_decode, dwell_s=args.dwell,
+                       stop_file=args.stop_file, prompt=_no_operator)
+    return RealWorld(args.bdf, args.port, args.uuid, open_rw=args.execute,
+                     restore_decode=not args.no_restore_decode)
+
+
 def cmd_campaign(args):
-    world = RealWorld(args.bdf, args.port, args.uuid, open_rw=args.execute,
-                      restore_decode=not args.no_restore_decode)
+    world = _campaign_world(args)
     camp = Campaign(world, plan=args.plan, journal=Journal(args.journal), execute=args.execute,
                     budget=args.budget,
                     planner=(Planner(rails=args.rails) if args.rails else None), pd=args.pd,
                     confirm=(lambda: input("НЕОБРАТИМО: прожечь %s? введите ДА: " % args.plan).strip() == "ДА")
                     if args.execute else None)
-    rep = camp.run()
+    try:
+        rep = camp.run()
+    finally:
+        if args.cycle == "s3":
+            world.release()                  # nothing armed, nothing in the flash slot
     print(_dump(rep.as_dict(), args.json))
     return 0 if rep.outcome in ("fixed", "already-fixed") else 1
 
@@ -273,6 +292,14 @@ def build_parser():
                         "кампания останавливается, если прошивка Pico сообщает другое")
     p.add_argument("--no-restore-decode", action="store_true",
                    help="do not call the upstream restore_config when BAR0 is dead after a power cycle")
+    p.add_argument("--cycle", choices=("operator", "s3"), default="operator",
+                   help="кто снимает питание карты: operator = человек по подсказкам (по умолчанию); "
+                        "s3 = стенд уходит в suspend-to-RAM и просыпается по будильнику RTC: карта "
+                        "обесточена, хост и Pico сохраняют питание, вопросов никому не задаётся")
+    p.add_argument("--dwell", type=int, default=90,
+                   help="для --cycle s3: сколько секунд карта остаётся без питания (10..3600, по умолчанию 90)")
+    p.add_argument("--stop-file",
+                   help="для --cycle s3: кампания останавливается перед следующим выстрелом, если файл существует")
     p.set_defaults(fn=cmd_campaign)
     p = sub.add_parser("pico"); p.add_argument("--port", required=True)
     p.add_argument("action", choices=["status", "arm", "darm", "disarm", "result", "shot", "trace", "store", "auto", "autooff"])

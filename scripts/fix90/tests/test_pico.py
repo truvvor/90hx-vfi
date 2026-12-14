@@ -310,6 +310,143 @@ def test_real_world_arms_only_after_the_rail_is_low():
     assert "rail did not go low" in str(e.value) and "ARM" not in events
 
 
+def _s3_world(events, lines):
+    """S3World on the simulator Pico: the fake suspend plays the power cycle of the card
+    inside the host's sleep (rails fall, rails return, an armed trigger fires)."""
+    from fix90.campaign import S3World
+
+    class Bar:
+        label = "fake"
+        writable = False
+
+        def close(self):
+            pass
+
+        def rd32(self, addr):
+            return 0xB72000A1
+
+    class Pic(SimPico):
+        def cmd(self, line):
+            events.append(line)
+            return SimPico.cmd(self, line)
+
+    def suspend():
+        events.append("S3")
+        w.pico.rail_high, w.pico.now = False, 0               # the rails fall
+        w.pico.rail_high, w.pico.now = True, 990              # the resume: the rails are back
+        if w.pico.armed:                                       # an armed trigger fires on that
+            w.pico.armed, w.pico.fired, w.pico.wait_low = False, True, False
+            w.pico.result = ("src=0 thr_mv=300 delay=0 width=100 count=3 gap=20 post=300 mask=1 "
+                             "trig=372 lat_us=4 late_us=4 pex0=0 pexrel_us=180 trace=ok skipped=0")
+        return 90.0
+
+    def open_bar():
+        w.bar = Bar()                                          # the card is back: a fresh mapping answers
+        return w.bar
+
+    w = S3World("0000:01:00.0", "COMX", "GPU-x", poll_s=0, dwell_s=90, suspend=suspend, log=lines.append)
+    w.bar, w.pico = Bar(), Pic()
+    w.pico.flash = "valid"
+    w.pico.rail_high, w.pico.now = True, 990                  # the card is up
+    w._open_bar = open_bar
+    return w
+
+
+def test_s3_world_stores_the_slot_arms_then_sleeps():
+    """--cycle s3: the stand is suspended to RAM; the card loses its power and the Pico
+    keeps it.  The parameters go into the flash slot first (a board may cut the USB power
+    in S3: the Pico then boots at the resume and arms from the slot), then into the
+    trigger ('A'), and only then the host sleeps."""
+    events, lines = [], []
+    w = _s3_world(events, lines)
+    cfg = RailParams()
+    info = w.power_cycle(cfg)
+    args = cfg.cmd()[2:]
+    assert events == ["Q 1 1 " + args, "A " + args, "S3", "v"]      # 'v': the Pico answers after the resume
+    assert info == {"cmd": cfg.cmd(), "s3_s": 90.0}
+    st = w.pico.status()
+    assert st["fired"] == 1 and st["armed"] == 0
+    assert st["auto"] == 1 and st["left"] == 1 and w.pico.cfg == cfg   # the slot holds the same shot
+    assert any("S3" in x for x in lines)
+
+
+def test_s3_world_clean_cycle_clears_the_slot_and_disarms():
+    events, lines = [], []
+    w = _s3_world(events, lines)
+    w.pico.rail_high = False
+    w.pico.cmd("a " + RailParams().args())
+    w.pico.cmd("Q 1")
+    w.pico.rail_high = True
+    events.clear()
+    assert w.power_cycle(None) == {"cmd": None, "s3_s": 90.0}
+    assert events == ["Q 0", "v", "q", "S3", "v"]            # slot, trigger, and only then the sleep
+    st = w.pico.status()
+    assert st["fired"] == 0 and st["armed"] == 0 and st["auto"] == 0
+
+
+def test_s3_world_release_and_stop_file(tmp_path):
+    from fix90.campaign import StopHunt
+
+    events, lines = [], []
+    w = _s3_world(events, lines)
+    w.stop_file = str(tmp_path / "STOP")
+    w.pico.cmd("A " + RailParams().args())
+    w.pico.cmd("Q 1")
+    w.release()
+    assert events[-2:] == ["Q 0", "q"]
+    st = w.pico.status()
+    assert st["auto"] == 0 and st["armed"] == 0
+    events.clear()
+    w.release()                                              # already free: nothing is sent
+    assert events == ["v"]
+    (tmp_path / "STOP").write_text("")
+    with pytest.raises(StopHunt) as e:
+        w.power_cycle(RailParams())
+    assert "stop file" in str(e.value) and "S3" not in events
+
+
+def test_s3_suspend_programs_the_rtc_alarm_and_sleeps_deep(tmp_path, monkeypatch):
+    import builtins
+    import io
+    from fix90 import campaign as camp
+
+    rtc, state, mode = (str(tmp_path / n) for n in ("wakealarm", "state", "mem_sleep"))
+    log, clock, real_open = [], {"t": 1000.0, "mode": "[s2idle] deep\n"}, builtins.open
+
+    class W(io.StringIO):
+        def __init__(self, path):
+            super().__init__()
+            self.path = path
+
+        def write(self, text):
+            log.append((self.path, text))
+            if self.path == state:
+                clock["t"] += 90.0                            # the host sleeps inside this write
+            return len(text)
+
+    def fake_open(path, fmode="r", *a, **k):
+        path = str(path)
+        if path in (rtc, state, mode):
+            if "w" in fmode:
+                return W(path)
+            return io.StringIO(clock["mode"] if path == mode else "freeze mem disk\n")
+        return real_open(path, fmode, *a, **k)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    monkeypatch.setattr(camp.time, "time", lambda: clock["t"])
+    w = camp.S3World("0000:01:00.0", "COMX", "GPU-x", dwell_s=45)
+    for name, path in (("RTC_WAKEALARM", rtc), ("POWER_STATE", state), ("MEM_SLEEP", mode)):
+        monkeypatch.setattr(camp.S3World, name, path)
+    assert w._suspend_to_ram() == 90.0
+    assert log == [(mode, "deep\n"), (rtc, "0\n"), (rtc, "+45\n"), (state, "mem\n")]
+    log.clear()
+    clock["mode"] = "s2idle [deep]\n"
+    w._suspend_to_ram()
+    assert log == [(rtc, "0\n"), (rtc, "+45\n"), (state, "mem\n")]     # already deep: the mode is left alone
+    with pytest.raises(ValueError):
+        camp.S3World("0000:01:00.0", "COMX", "GPU-x", dwell_s=5)
+
+
 def test_real_world_restores_a_dead_bar_after_a_power_cycle():
     """After a power cycle the card's config space is blank: BAR0 reads all ones until the
     upstream restore_config (BAR0 address + PCI_COMMAND.MEMORY) has run."""

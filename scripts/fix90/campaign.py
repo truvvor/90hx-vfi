@@ -5,6 +5,10 @@ armed; the result is classified from register reads and journalled.  The planner
 sweeps rail x delay at a pulse width, brackets the transition between "too
 shallow" and "too deep" and adjusts the pulse area until a golden window shows.
 Only then does the burner run, and only with --execute (or in the simulator).
+
+Who removes the card's power is the world's business: RealWorld asks the
+operator, S3World suspends the whole stand to RAM (the card loses its power,
+the host and the Pico keep theirs) and wakes it by the RTC alarm.
 """
 from __future__ import annotations
 
@@ -264,6 +268,85 @@ class RealWorld:
         raise TimeoutError("%s within %d s" % (message, self.timeout_s))
 
 
+class StopHunt(Exception):
+    """The hunt ends between two shots: the operator created the stop file."""
+
+
+class S3World(RealWorld):
+    """The whole stand is suspended to RAM (deep S3) and wakes by the RTC alarm.
+
+    In S3 the card loses its power - a cold power-on for it - while the host
+    keeps its memory and this process and the Pico keeps the USB standby
+    power, so a trigger armed with 'A' before the suspend fires on the next
+    rise of the rail.  Nobody is asked anything.  The same parameters also go
+    into the flash slot, so the shot still happens on a board that cuts the
+    USB power in S3: the Pico then boots at the resume and arms from the slot
+    before the card does."""
+
+    RTC_WAKEALARM = "/sys/class/rtc/rtc0/wakealarm"
+    POWER_STATE = "/sys/power/state"
+    MEM_SLEEP = "/sys/power/mem_sleep"
+
+    def __init__(self, *args, dwell_s=90, suspend=None, stop_file=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not 10 <= dwell_s <= 3600:
+            raise ValueError("dwell_s=%r: 10..3600 s" % (dwell_s,))
+        self.dwell_s = dwell_s
+        self.stop_file = stop_file
+        self._suspend = suspend or self._suspend_to_ram
+
+    def power_cycle(self, glitch=None):
+        if self.stop_file and os.path.exists(self.stop_file):
+            raise StopHunt("stop file %s" % self.stop_file)
+        self._close_bar()                    # the old mapping cannot outlive the cycle
+        pico = self._pico()
+        if glitch is None:
+            pico.auto_arm_off()              # else a rebooting Pico would fire on its boot
+            if pico.status().get("armed") == 1:
+                pico.disarm()
+            cmd = None
+        else:
+            pico.auto_arm(1, glitch)         # the flash slot first: valid whatever S3 does to USB
+            pico.deferred_arm(glitch)
+            cmd = glitch.cmd()
+        slept = self._suspend()
+        self.log("S3: карта была без питания %.0f с" % slept)
+        self._wait(self._card_back, "card did not come back")
+        self._wait(self._pico_back, "Pico did not come back")
+        return {"cmd": cmd, "s3_s": round(slept, 1)}
+
+    def release(self):
+        """After the campaign: no armed trigger and nothing in the flash slot,
+        so the next power-on of the card is a clean one."""
+        try:
+            st = self._pico().status()
+            if st.get("auto") == 1:
+                self._pico().auto_arm_off()
+                self.log("слот авто-взведения очищен")
+            if st.get("armed") == 1:
+                self._pico().disarm()
+                self.log("триггер снят со взведения")
+        except (PicoError, OSError, AttributeError) as e:
+            self.log("НЕ УДАЛОСЬ ОСВОБОДИТЬ PICO: %s" % e)
+
+    def _suspend_to_ram(self):
+        """RTC wakealarm in dwell_s seconds, then 'mem': the write returns when
+        the host has resumed.  The sleep mode must be 'deep' (S3): in s2idle
+        the card keeps its power and nothing is cycled."""
+        with open(self.MEM_SLEEP) as f:
+            mode = f.read()
+        if "[deep]" not in mode:
+            with open(self.MEM_SLEEP, "w") as f:
+                f.write("deep\n")
+        for text in ("0\n", "+%d\n" % self.dwell_s):
+            with open(self.RTC_WAKEALARM, "w") as f:
+                f.write(text)
+        t = time.time()                       # monotonic stops while the host sleeps
+        with open(self.POWER_STATE, "w") as f:
+            f.write("mem\n")
+        return time.time() - t
+
+
 class _Reopening:
     """BAR0 facade that survives a re-enumeration of the card."""
 
@@ -386,6 +469,9 @@ class Campaign:
             why = self.planner.why
             try:
                 info = self.world.power_cycle(params)      # the world arms the trigger
+            except StopHunt as e:
+                r.outcome = "stopped (%s)" % e
+                return None
             except TimeoutError as e:
                 r.outcome = "timeout: %s" % e
                 return None

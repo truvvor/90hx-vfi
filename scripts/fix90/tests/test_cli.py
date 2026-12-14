@@ -77,3 +77,45 @@ def test_iff_command_survives_erased_rows(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "WRITE_DW  0x00824310 <- 0x00000001" in out
     assert "INVALID" in out and "опкод" not in out
+
+def test_campaign_cycle_argument():
+    ap = build_parser()
+    args = ap.parse_args(["campaign", "--bdf", "0000:01:00.0", "--port", "COM9"])
+    assert (args.cycle, args.dwell, args.stop_file) == ("operator", 90, None)
+    args = ap.parse_args(["campaign", "--bdf", "0000:01:00.0", "--port", "COM9", "--cycle", "s3",
+                          "--dwell", "60", "--stop-file", "/run/fix90/STOP"])
+    assert (args.cycle, args.dwell, args.stop_file) == ("s3", 60, "/run/fix90/STOP")
+    with pytest.raises(SystemExit):
+        ap.parse_args(["campaign", "--bdf", "0000:01:00.0", "--port", "COM9", "--cycle", "reboot"])
+
+
+def test_campaign_s3_cycle_runs_unattended_and_releases_the_pico(monkeypatch):
+    """--cycle s3 builds the S3World, never waits for the operator and clears the Pico
+    (trigger and flash slot) whatever the campaign ended with."""
+    from fix90 import cli
+    real_release = cli.S3World.release
+    seen = {}
+
+    class FakeS3(SimWorld):
+        from fix90.campaign import RealWorld
+        _pico = RealWorld._pico                               # what release() needs from the real world
+        log = staticmethod(quiet)
+
+        def __init__(self, *a, **k):
+            super().__init__(seed=1, pd="direct")
+            self.pico.auto, self.pico.left = True, 1            # a slot left by an earlier session
+            seen.update(args=a, kwargs=k, released=0)
+
+        def release(self):
+            seen["released"] += 1
+            real_release(self)                                 # the real cleanup on the simulator Pico
+            seen["slot"] = self.pico.status()["auto"]
+
+    monkeypatch.setattr(cli, "S3World", FakeS3)
+    rc = cli.main(["campaign", "--bdf", "0000:03:00.0", "--port", "/dev/ttyACM0", "--rails", "1", "--pd", "direct",
+                   "--cycle", "s3", "--dwell", "60", "--budget", "3"])
+    assert rc == 1                                             # three shots fix nothing
+    assert seen["args"][0] == "0000:03:00.0" and seen["kwargs"]["dwell_s"] == 60
+    assert seen["released"] == 1 and seen["slot"] == 0
+    with pytest.raises(RuntimeError, match="prompt"):
+        seen["kwargs"]["prompt"]("ВЫКЛЮЧИТЕ питание карты")     # a prompt would hang a detached campaign
