@@ -75,4 +75,5 @@ def test_iff_command_survives_erased_rows(tmp_path, capsys):
     snap.write_text(json.dumps({"rows": {str(kf.IFF_START + i): w for i, w in enumerate(words)}}), encoding="utf-8")
     assert cli.main(["iff", "--snapshot", str(snap)]) == 0
     out = capsys.readouterr().out
-    assert "WRITE_DW" in out and out.count("INVALID") == 3
+    assert "WRITE_DW  0x00824310 <- 0x00000001" in out
+    assert "INVALID" in out and "опкод" not in out

@@ -97,12 +97,12 @@ def cmd_iff(args):
     for e in prog.errors:
         print("  ошибка:", e)
     for rec in prog.records:
-        if rec.op == iffmod.OP_WRITE_DW:
+        if rec.op == "WRITE_DW":                         # Record.op is a name, not the opcode
             print("  строка %3d  WRITE_DW  0x%08X <- 0x%08X" % (rec.row, rec.addr, rec.args[0]))
-        elif rec.op == iffmod.OP_MODIFY_DW:
+        elif rec.op == "MODIFY_DW":
             print("  строка %3d  MODIFY_DW 0x%08X &= 0x%08X |= 0x%08X" % (rec.row, rec.addr, rec.args[0], rec.args[1]))
         else:
-            print("  строка %3d  %s (пропущена)" % (rec.row, rec.op))      # INVALID: erased row
+            print("  строка %3d  %s: стёртая строка, пропущена" % (rec.row, rec.op))
     return 0
 
 
