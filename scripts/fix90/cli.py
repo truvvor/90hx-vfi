@@ -216,6 +216,7 @@ def cmd_campaign(args):
     camp = Campaign(world, plan=args.plan, journal=Journal(args.journal), execute=args.execute,
                     budget=args.budget,
                     planner=(Planner(rails=args.rails) if args.rails else None), pd=args.pd,
+                    hunt_only=args.hunt_only,
                     confirm=(lambda: input("НЕОБРАТИМО: прожечь %s? введите ДА: " % args.plan).strip() == "ДА")
                     if args.execute else None)
     try:
@@ -298,6 +299,9 @@ def build_parser():
                         "обесточена, хост и Pico сохраняют питание, вопросов никому не задаётся")
     p.add_argument("--dwell", type=int, default=90,
                    help="для --cycle s3: сколько секунд карта остаётся без питания (10..3600, по умолчанию 90)")
+    p.add_argument("--hunt-only", action="store_true",
+                   help="только искать окно: открытый booter не считается «уже починено», на golden "
+                        "кампания останавливается; прожига не будет даже с --execute")
     p.add_argument("--stop-file",
                    help="для --cycle s3: кампания останавливается перед следующим выстрелом, если файл существует")
     p.set_defaults(fn=cmd_campaign)

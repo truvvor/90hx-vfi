@@ -42,6 +42,39 @@ def test_without_execute_the_card_is_left_alone():
     assert rep.outcome == "burn-validated" and w.card.otp_writes == []
 
 
+def test_hunt_only_never_burns_and_does_not_call_an_open_booter_fixed():
+    """A good card (booter gate already open) is not "already-fixed" for a pure window
+    search, and golden ends the campaign: no pretest, no burn, even with --execute."""
+    from fix90 import classify as cl
+    from fix90.campaign import Planner
+    from fix90.fuseregs import FuseRegs, addr_of
+
+    addr = addr_of("SPARE_FUSES_4")
+
+    class Proxy:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def rd32(self, a):
+            return 0 if a == addr else self.inner.rd32(a)     # SPARE_4 = 0: the booter gate is open
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+    def world():
+        w = SimWorld(seed=1)
+        w.bar = Proxy(w.bar)
+        w.fuse = FuseRegs(w.bar, sleeper=w.card.sleep)
+        return w
+
+    assert Campaign(world(), "row200", execute=True, log=quiet).run().outcome == "already-fixed"
+    w = world()
+    rep = Campaign(w, "row200", execute=True, hunt_only=True, budget=40, log=quiet,
+                   planner=Planner(rails=(1,))).run()
+    assert rep.outcome == "golden" and rep.shots and rep.burn == {} and rep.pretest == {}
+    assert w.card.otp_writes == [] and rep.permanence == {}
+
+
 def test_planner_brackets_the_transition():
     p = Planner(delays=(0, 100, 200, 300, 400, 500), width=100)
     for d, state in zip((0, 100, 200), ("stock", "under", "over")):

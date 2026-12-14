@@ -9,6 +9,10 @@ Only then does the burner run, and only with --execute (or in the simulator).
 Who removes the card's power is the world's business: RealWorld asks the
 operator, S3World suspends the whole stand to RAM (the card loses its power,
 the host and the Pico keep theirs) and wakes it by the RTC alarm.
+
+hunt_only looks for the window and nothing else: a card whose booter gate is
+already open is not "already-fixed", and on golden the campaign stops and
+leaves the card as it is - no pretest, no burn, even with --execute.
 """
 from __future__ import annotations
 
@@ -392,8 +396,9 @@ class CampaignReport:
 
 class Campaign:
     def __init__(self, world, plan="row200", journal=None, execute=False, budget=40,
-                 planner=None, log=print, confirm=None, pd=None):
+                 planner=None, log=print, confirm=None, pd=None, hunt_only=False):
         self.world = world
+        self.hunt_only = hunt_only
         self.pd = pd                # 'gate' | 'direct': wiring the board must have
         self.plan = plan
         self.journal = journal or Journal(None)
@@ -447,7 +452,7 @@ class Campaign:
             self._clean_cycle()
             reads, v0 = self._classify()
             r.baseline = v0.summary()
-        if v0.booter_ok:
+        if v0.booter_ok and not self.hunt_only:
             r.outcome = "already-fixed"
             return r
         if v0.state == "golden" and v0.golden_for(self.plan):
@@ -457,6 +462,11 @@ class Campaign:
         golden_reads = self._hunt()
         if golden_reads is None:
             r.outcome = r.outcome or "no-window"     # _hunt names its own reasons
+            return r
+        if self.hunt_only:
+            self.log("окно открыто; --hunt-only: ни предтеста, ни прожига. Карта не циклируется, "
+                     "пока не будет указания: окно живёт до следующего старта карты.")
+            self.journal.event("golden", hunt_only=True, reads=golden_reads)
             return r
         return self._finish(golden_reads)
 

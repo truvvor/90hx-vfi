@@ -81,7 +81,7 @@ def test_iff_command_survives_erased_rows(tmp_path, capsys):
 def test_campaign_cycle_argument():
     ap = build_parser()
     args = ap.parse_args(["campaign", "--bdf", "0000:01:00.0", "--port", "COM9"])
-    assert (args.cycle, args.dwell, args.stop_file) == ("operator", 90, None)
+    assert (args.cycle, args.dwell, args.stop_file, args.hunt_only) == ("operator", 90, None, False)
     args = ap.parse_args(["campaign", "--bdf", "0000:01:00.0", "--port", "COM9", "--cycle", "s3",
                           "--dwell", "60", "--stop-file", "/run/fix90/STOP"])
     assert (args.cycle, args.dwell, args.stop_file) == ("s3", 60, "/run/fix90/STOP")
@@ -119,3 +119,7 @@ def test_campaign_s3_cycle_runs_unattended_and_releases_the_pico(monkeypatch):
     assert seen["released"] == 1 and seen["slot"] == 0
     with pytest.raises(RuntimeError, match="prompt"):
         seen["kwargs"]["prompt"]("ВЫКЛЮЧИТЕ питание карты")     # a prompt would hang a detached campaign
+
+def test_campaign_hunt_only_argument():
+    args = build_parser().parse_args(["campaign", "--bdf", "0000:01:00.0", "--port", "COM9", "--hunt-only"])
+    assert args.hunt_only is True
