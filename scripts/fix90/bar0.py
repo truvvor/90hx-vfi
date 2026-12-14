@@ -48,8 +48,18 @@ class Bar0:
             return True
 
 
+def norm_bdf(bdf):
+    """Canonical BDF as sysfs names it: 0000:03:00.0 (domain added when omitted)."""
+    parts = bdf.strip().lower().split(":")
+    if len(parts) == 2:
+        parts = ["0000"] + parts
+    if len(parts) != 3 or not parts[2][2:].startswith(".") or len(parts[0]) != 4:
+        raise Bar0Error("bad PCI address: %r (expected 0000:03:00.0 or 03:00.0)" % bdf)
+    return ":".join(parts)
+
+
 def bdf_path(bdf):
-    return "/sys/bus/pci/devices/" + bdf.replace(":", "").lower()
+    return "/sys/bus/pci/devices/" + norm_bdf(bdf)
 
 
 class SysfsBar0(Bar0):
