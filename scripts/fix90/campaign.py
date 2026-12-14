@@ -281,43 +281,58 @@ class S3World(RealWorld):
 
     In S3 the card loses its power - a cold power-on for it - while the host
     keeps its memory and this process and the Pico keeps the USB standby
-    power, so a trigger armed with 'A' before the suspend fires on the next
-    rise of the rail.  Nobody is asked anything.  The same parameters also go
-    into the flash slot, so the shot still happens on a board that cuts the
-    USB power in S3: the Pico then boots at the resume and arms from the slot
-    before the card does."""
+    power, so a trigger armed with 'A' right before the suspend fires on the
+    next rise of the rail.  Nobody is asked anything.
+
+    Bounded by construction: a shot budget, a wall-clock deadline (--until),
+    a stop file, and a pause awake before every cycle, so the stand is always
+    reachable long enough to be stopped.  The flash slot is never used: a slot
+    would fire by itself on a boot this process cannot see.  If a board cuts
+    the USB power in S3, the deferred trigger is simply lost and the campaign
+    ends with pico-never-fired."""
 
     RTC_WAKEALARM = "/sys/class/rtc/rtc0/wakealarm"
     POWER_STATE = "/sys/power/state"
     MEM_SLEEP = "/sys/power/mem_sleep"
 
-    def __init__(self, *args, dwell_s=90, suspend=None, stop_file=None, **kwargs):
+    def __init__(self, *args, dwell_s=90, pause_s=20, until=None, suspend=None, stop_file=None, **kwargs):
         super().__init__(*args, **kwargs)
         if not 10 <= dwell_s <= 3600:
             raise ValueError("dwell_s=%r: 10..3600 s" % (dwell_s,))
+        if pause_s < 0:
+            raise ValueError("pause_s=%r: >= 0" % (pause_s,))
         self.dwell_s = dwell_s
+        self.pause_s = pause_s
+        self.deadline = until                  # epoch seconds or None
         self.stop_file = stop_file
+        self.cycles = 0
         self._suspend = suspend or self._suspend_to_ram
 
     def power_cycle(self, glitch=None):
         if self.stop_file and os.path.exists(self.stop_file):
             raise StopHunt("stop file %s" % self.stop_file)
+        if self.deadline and time.time() >= self.deadline:
+            raise StopHunt("deadline %s" % time.strftime("%H:%M", time.localtime(self.deadline)))
+        if self.cycles and self.pause_s:
+            time.sleep(self.pause_s)          # a window in which the stand can be stopped
         self._close_bar()                    # the old mapping cannot outlive the cycle
         pico = self._pico()
         if glitch is None:
-            pico.auto_arm_off()              # else a rebooting Pico would fire on its boot
+            pico.auto_arm_off()
             if pico.status().get("armed") == 1:
                 pico.disarm()
             cmd = None
         else:
-            pico.auto_arm(1, glitch)         # the flash slot first: valid whatever S3 does to USB
             pico.deferred_arm(glitch)
             cmd = glitch.cmd()
+        self.cycles += 1
         slept = self._suspend()
-        self.log("S3: карта была без питания %.0f с" % slept)
+        with open(self.RTC_WAKEALARM, "w") as f:
+            f.write("0\n")                   # no alarm left behind
+        self.log("S3 %d: карта была без питания %.0f с" % (self.cycles, slept))
         self._wait(self._card_back, "card did not come back")
         self._wait(self._pico_back, "Pico did not come back")
-        return {"cmd": cmd, "s3_s": round(slept, 1)}
+        return {"cmd": cmd, "s3_s": round(slept, 1), "cycle": self.cycles}
 
     def release(self):
         """After the campaign: no armed trigger and nothing in the flash slot,
@@ -516,8 +531,15 @@ class Campaign:
                 state, detail = v.state, v.summary()
             except (Bar0Error, OSError) as e:
                 reads, state, detail = {}, "lost", str(e)
+            try:
+                trace = self._pico().trace().summary()
+            except (PicoError, OSError, AttributeError):
+                trace = None
             self.journal.event("shot", n=n, params=params.as_dict(), state=state, detail=detail,
-                               why=why, power=info, fired=shot is not None, pico=res)
+                               why=why, power=info, fired=shot is not None, pico=res,
+                               reads={k: v if isinstance(v, (int, str, bool, type(None))) else str(v)
+                                      for k, v in reads.items()},
+                               trace=trace)
             if shot is None:
                 # The actuators did not move: this cycle says nothing about the
                 # parameters and is not fed to the planner.

@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -202,10 +203,20 @@ def _no_operator(text):
     raise RuntimeError("prompt in --cycle s3: " + text)
 
 
+def until_epoch(text, now=None):
+    """"--until HH:MM" on the stand's own clock.  A time that has passed today means
+    tomorrow: a campaign started at 23:50 with --until 07:15 must run past midnight."""
+    h, m = text.split(":")
+    lt = time.localtime(time.time() if now is None else now)
+    until = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, int(h), int(m), 0, 0, 0, -1))
+    return until + 86400 if until <= (time.time() if now is None else now) else until
+
+
 def _campaign_world(args):
     if args.cycle == "s3":
         return S3World(args.bdf, args.port, args.uuid, open_rw=args.execute,
                        restore_decode=not args.no_restore_decode, dwell_s=args.dwell,
+                       pause_s=args.pause, until=(until_epoch(args.until) if args.until else None),
                        stop_file=args.stop_file, prompt=_no_operator)
     return RealWorld(args.bdf, args.port, args.uuid, open_rw=args.execute,
                      restore_decode=not args.no_restore_decode)
@@ -213,10 +224,12 @@ def _campaign_world(args):
 
 def cmd_campaign(args):
     world = _campaign_world(args)
+    tune = args.rails or args.width or args.count or args.thr
     camp = Campaign(world, plan=args.plan, journal=Journal(args.journal), execute=args.execute,
                     budget=args.budget,
-                    planner=(Planner(rails=args.rails) if args.rails else None), pd=args.pd,
-                    hunt_only=args.hunt_only,
+                    planner=(Planner(rails=args.rails or (2, 1), width=args.width or 100,
+                                     count=args.count or 3, thr_mv=args.thr or 300) if tune else None),
+                    pd=args.pd, hunt_only=args.hunt_only,
                     confirm=(lambda: input("НЕОБРАТИМО: прожечь %s? введите ДА: " % args.plan).strip() == "ДА")
                     if args.execute else None)
     try:
@@ -302,6 +315,15 @@ def build_parser():
     p.add_argument("--hunt-only", action="store_true",
                    help="только искать окно: открытый booter не считается «уже починено», на golden "
                         "кампания останавливается; прожига не будет даже с --execute")
+    p.add_argument("--pause", type=int, default=20,
+                   help="для --cycle s3: сколько секунд стенд бодрствует перед каждым следующим циклом "
+                        "(окно, в котором его можно остановить), по умолчанию 20")
+    p.add_argument("--until",
+                   help="для --cycle s3: остановиться перед следующим выстрелом в ЧЧ:ММ по часам стенда "
+                        "(время, уже прошедшее сегодня, значит завтра)")
+    p.add_argument("--width", type=int, help="стартовая длительность импульса, мкс (по умолчанию 100)")
+    p.add_argument("--count", type=int, help="импульсов в пачке (по умолчанию 3)")
+    p.add_argument("--thr", type=int, help="порог триггера по шине, мВ (по умолчанию 300)")
     p.add_argument("--stop-file",
                    help="для --cycle s3: кампания останавливается перед следующим выстрелом, если файл существует")
     p.set_defaults(fn=cmd_campaign)

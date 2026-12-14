@@ -75,6 +75,22 @@ def test_hunt_only_never_burns_and_does_not_call_an_open_booter_fixed():
     assert w.card.otp_writes == [] and rep.permanence == {}
 
 
+def test_journal_keeps_registers_and_trace_of_every_shot(tmp_path):
+    """Offline analysis needs the raw evidence of a shot, not only its verdict: the named
+    registers and the ADC trace summary go into the journal (rows are never there)."""
+    import json
+    from fix90.burn import Journal
+    from fix90.campaign import Planner
+    path = tmp_path / "j.jsonl"
+    rep = Campaign(SimWorld(seed=1), "row200", journal=Journal(str(path)), log=quiet,
+                   planner=Planner(rails=(1,))).run()
+    shots = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+    shots = [e for e in shots if e.get("kind") == "shot"]
+    assert len(shots) == len(rep.shots) >= 1
+    assert all("FUSECTRL" in e["reads"] and isinstance(e["trace"], str) for e in shots)
+    assert all("rows" not in e for e in shots)
+
+
 def test_planner_brackets_the_transition():
     p = Planner(delays=(0, 100, 200, 300, 400, 500), width=100)
     for d, state in zip((0, 100, 200), ("stock", "under", "over")):

@@ -123,3 +123,52 @@ def test_campaign_s3_cycle_runs_unattended_and_releases_the_pico(monkeypatch):
 def test_campaign_hunt_only_argument():
     args = build_parser().parse_args(["campaign", "--bdf", "0000:01:00.0", "--port", "COM9", "--hunt-only"])
     assert args.hunt_only is True
+
+def test_campaign_tuning_arguments_and_until():
+    import time
+    from fix90 import cli
+    args = build_parser().parse_args(["campaign", "--bdf", "0000:01:00.0", "--port", "COM9", "--cycle", "s3",
+                                      "--until", "07:15", "--pause", "30", "--width", "20", "--count", "1",
+                                      "--thr", "500"])
+    assert (args.until, args.pause, args.width, args.count, args.thr) == ("07:15", 30, 20, 1, 500)
+    plain = build_parser().parse_args(["campaign", "--bdf", "0000:01:00.0", "--port", "COM9"])
+    assert (plain.until, plain.pause, plain.width, plain.count, plain.thr) == (None, 20, None, None, None)
+    now = time.mktime((2026, 12, 14, 23, 50, 0, 0, 0, -1))                 # a run started before midnight
+    assert cli.until_epoch("07:15", now) == time.mktime((2026, 12, 15, 7, 15, 0, 0, 0, -1))
+    now = time.mktime((2026, 12, 15, 0, 10, 0, 0, 0, -1))
+    assert cli.until_epoch("07:15", now) == time.mktime((2026, 12, 15, 7, 15, 0, 0, 0, -1))
+    with pytest.raises(ValueError):
+        cli.until_epoch("7 och 15", now)
+
+
+def test_campaign_tuning_reaches_the_planner(monkeypatch):
+    from fix90 import cli
+    seen = {}
+
+    class FakeS3(SimWorld):
+        from fix90.campaign import RealWorld
+        _pico = RealWorld._pico
+        log = staticmethod(quiet)
+
+        def __init__(self, *a, **k):
+            super().__init__(seed=1, pd="direct")
+            seen.update(kwargs=k)
+            self.pico.auto, self.pico.left = True, 1
+
+        def release(self):
+            cli.S3World.__mro__  # the real class is patched away; nothing to call
+
+    monkeypatch.setattr(cli, "S3World", FakeS3)
+    original = cli.Campaign
+
+    def spy(world, **kw):
+        seen["planner"] = kw.get("planner")
+        seen["world"] = world
+        return original(world, **kw)
+
+    monkeypatch.setattr(cli, "Campaign", spy)
+    cli.main(["campaign", "--bdf", "0000:03:00.0", "--port", "/dev/ttyACM0", "--pd", "direct",
+              "--cycle", "s3", "--rails", "1", "--width", "20", "--count", "1", "--thr", "500", "--budget", "1"])
+    pl = seen["planner"]
+    assert (pl.rails, pl.thr_mv) == ((1,), 500) and pl.levels[1] == [(20, 1)]
+    assert seen["kwargs"]["pause_s"] == 20 and seen["kwargs"]["until"] is None

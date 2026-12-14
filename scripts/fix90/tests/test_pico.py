@@ -310,7 +310,7 @@ def test_real_world_arms_only_after_the_rail_is_low():
     assert "rail did not go low" in str(e.value) and "ARM" not in events
 
 
-def _s3_world(events, lines):
+def _s3_world(events, lines, tmp_path, pause_s=0, until=None):
     """S3World on the simulator Pico: the fake suspend plays the power cycle of the card
     inside the host's sleep (rails fall, rails return, an armed trigger fires)."""
     from fix90.campaign import S3World
@@ -338,13 +338,16 @@ def _s3_world(events, lines):
             w.pico.armed, w.pico.fired, w.pico.wait_low = False, True, False
             w.pico.result = ("src=0 thr_mv=300 delay=0 width=100 count=3 gap=20 post=300 mask=1 "
                              "trig=372 lat_us=4 late_us=4 pex0=0 pexrel_us=180 trace=ok skipped=0")
+            w.pico.trace_data = ["trace n=16 first=0 t0=8 ns_per=2000 over=0 ring=16384"] + ["3BC"] * 2
         return 90.0
 
     def open_bar():
         w.bar = Bar()                                          # the card is back: a fresh mapping answers
         return w.bar
 
-    w = S3World("0000:01:00.0", "COMX", "GPU-x", poll_s=0, dwell_s=90, suspend=suspend, log=lines.append)
+    w = S3World("0000:01:00.0", "COMX", "GPU-x", poll_s=0, dwell_s=90, pause_s=pause_s, until=until,
+                suspend=suspend, log=lines.append)
+    w.RTC_WAKEALARM = str(tmp_path / "wakealarm")              # the alarm is cleared after every resume
     w.bar, w.pico = Bar(), Pic()
     w.pico.flash = "valid"
     w.pico.rail_high, w.pico.now = True, 990                  # the card is up
@@ -352,33 +355,32 @@ def _s3_world(events, lines):
     return w
 
 
-def test_s3_world_stores_the_slot_arms_then_sleeps():
+def test_s3_world_arms_then_sleeps_without_the_flash_slot(tmp_path):
     """--cycle s3: the stand is suspended to RAM; the card loses its power and the Pico
-    keeps it.  The parameters go into the flash slot first (a board may cut the USB power
-    in S3: the Pico then boots at the resume and arms from the slot), then into the
-    trigger ('A'), and only then the host sleeps."""
+    keeps it.  The trigger is armed ('A') right before the sleep; the flash slot stays
+    untouched, because a slot would fire by itself on a boot the campaign cannot see."""
     events, lines = [], []
-    w = _s3_world(events, lines)
+    w = _s3_world(events, lines, tmp_path)
     cfg = RailParams()
     info = w.power_cycle(cfg)
-    args = cfg.cmd()[2:]
-    assert events == ["Q 1 1 " + args, "A " + args, "S3", "v"]      # 'v': the Pico answers after the resume
-    assert info == {"cmd": cfg.cmd(), "s3_s": 90.0}
+    assert events == ["A " + cfg.cmd()[2:], "S3", "v"]           # 'v': the Pico answers after the resume
+    assert info == {"cmd": cfg.cmd(), "s3_s": 90.0, "cycle": 1}
     st = w.pico.status()
-    assert st["fired"] == 1 and st["armed"] == 0
-    assert st["auto"] == 1 and st["left"] == 1 and w.pico.cfg == cfg   # the slot holds the same shot
-    assert any("S3" in x for x in lines)
+    assert st["fired"] == 1 and st["armed"] == 0 and st["auto"] == 0 and st["left"] == 0
+    assert any("S3 1" in x for x in lines)
+    with open(w.RTC_WAKEALARM) as f:
+        assert f.read() == "0\n"                              # no alarm left behind
 
 
-def test_s3_world_clean_cycle_clears_the_slot_and_disarms():
+def test_s3_world_clean_cycle_clears_the_slot_and_disarms(tmp_path):
     events, lines = [], []
-    w = _s3_world(events, lines)
+    w = _s3_world(events, lines, tmp_path)
     w.pico.rail_high = False
     w.pico.cmd("a " + RailParams().args())
     w.pico.cmd("Q 1")
     w.pico.rail_high = True
     events.clear()
-    assert w.power_cycle(None) == {"cmd": None, "s3_s": 90.0}
+    assert w.power_cycle(None) == {"cmd": None, "s3_s": 90.0, "cycle": 1}
     assert events == ["Q 0", "v", "q", "S3", "v"]            # slot, trigger, and only then the sleep
     st = w.pico.status()
     assert st["fired"] == 0 and st["armed"] == 0 and st["auto"] == 0
@@ -388,7 +390,7 @@ def test_s3_world_release_and_stop_file(tmp_path):
     from fix90.campaign import StopHunt
 
     events, lines = [], []
-    w = _s3_world(events, lines)
+    w = _s3_world(events, lines, tmp_path)
     w.stop_file = str(tmp_path / "STOP")
     w.pico.cmd("A " + RailParams().args())
     w.pico.cmd("Q 1")
@@ -403,6 +405,28 @@ def test_s3_world_release_and_stop_file(tmp_path):
     with pytest.raises(StopHunt) as e:
         w.power_cycle(RailParams())
     assert "stop file" in str(e.value) and "S3" not in events
+
+
+def test_s3_world_pauses_awake_before_each_cycle_and_keeps_the_deadline(tmp_path, monkeypatch):
+    """Control: after the first cycle every next one waits pause_s with the stand awake
+    (a window to stop it), and a passed deadline ends the hunt before anything is armed."""
+    from fix90 import campaign as camp
+    from fix90.campaign import StopHunt
+
+    events, lines, slept = [], [], []
+    monkeypatch.setattr(camp.time, "sleep", lambda s: slept.append(s))
+    monkeypatch.setattr(camp.time, "time", lambda: 1000.0)
+    w = _s3_world(events, lines, tmp_path, pause_s=7, until=1500.0)
+    w.power_cycle(RailParams())
+    w.power_cycle(RailParams())
+    assert slept == [7.0] and w.cycles == 2                    # no pause before the very first cycle
+    monkeypatch.setattr(camp.time, "time", lambda: 1500.0)
+    events.clear()
+    with pytest.raises(StopHunt) as e:
+        w.power_cycle(RailParams())
+    assert "deadline" in str(e.value) and events == [] and w.cycles == 2
+    with pytest.raises(ValueError):
+        _s3_world(events, lines, tmp_path, pause_s=-1)
 
 
 def test_s3_suspend_programs_the_rtc_alarm_and_sleeps_deep(tmp_path, monkeypatch):
