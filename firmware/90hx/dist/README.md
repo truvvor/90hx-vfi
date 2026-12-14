@@ -19,7 +19,7 @@ A `gate` image on a `direct` wired board puts 3.3 V on REFIN at the first pulse.
 the same.
 
 Flash: hold BOOTSEL, plug USB, copy the UF2 to the `RPI-RP2` drive.  The board
-re-enumerates as a CDC port (VID:PID `2e8a:000a`).  Then, once:
+re-enumerates as a CDC port (VID:PID `2e8a:0009`).  Then, once:
 
     python3 -m fix90.cli pico --port /dev/ttyACM0 status
     python3 -m fix90.cli pico --port /dev/ttyACM0 store      # leaves calibration mode, unlocks 'a' and 'Q'
