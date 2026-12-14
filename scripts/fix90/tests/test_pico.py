@@ -447,6 +447,22 @@ def test_s3_suspend_programs_the_rtc_alarm_and_sleeps_deep(tmp_path, monkeypatch
         camp.S3World("0000:01:00.0", "COMX", "GPU-x", dwell_s=5)
 
 
+def test_campaign_opens_a_real_pico_on_first_use():
+    """RealWorld keeps its Pico closed until first use, so campaign code must ask the
+    world for it: world.pico alone is None on real hardware (the first unattended run
+    on the stand stopped right there, before anything was armed)."""
+    from fix90.campaign import RealWorld
+
+    w = RealWorld("0000:01:00.0", "COMX", "GPU-x", log=lambda s: None)
+    w._open_pico = lambda: setattr(w, "pico", SimPico(pd="direct"))
+    c = Campaign(w, pd="direct")
+    assert w.pico is None and c._pico() is w.pico
+    assert c._pico().status()["pd"] == "direct"
+    lines = []
+    w = sim.SimWorld(seed=1, pd="direct")
+    assert Campaign(w, pd="direct", log=lines.append)._pico() is w.pico   # the simulator: same object
+
+
 def test_real_world_restores_a_dead_bar_after_a_power_cycle():
     """After a power cycle the card's config space is blank: BAR0 reads all ones until the
     upstream restore_config (BAR0 address + PCI_COMMAND.MEMORY) has run."""

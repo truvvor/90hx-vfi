@@ -397,6 +397,13 @@ class Campaign:
         self.confirm = confirm
         self.report = CampaignReport(plan, sim=bool(getattr(world, "sim", False)))
 
+    def _pico(self):
+        """The world's Pico.  A real one is opened on first use; the simulator's exists
+        from the start.  Campaign code must come here: world.pico alone is None on
+        real hardware until something opened it."""
+        opener = getattr(self.world, "_pico", None)
+        return opener() if callable(opener) else self.world.pico
+
     def _classify(self, rows=()):
         """Register snapshot + verdict.  Rows are extra evidence: with BAR0 open
         read-only (no --execute) their read commands are refused, and the
@@ -413,10 +420,11 @@ class Campaign:
         r = self.report
         r.journal = getattr(self.journal, "path", "") or ""
         self.journal.event("start", plan=self.plan, sim=r.sim, execute=self.execute)
-        if self.pd and self.world.pico.status().get("pd") != self.pd:
+        st = self._pico().status()
+        if self.pd and st.get("pd") != self.pd:
             r.outcome = "wrong-firmware"
             r.baseline = ("прошивка сообщает pd=%r, плата собрана как %r: прошить нужный UF2"
-                          % (self.world.pico.status().get("pd"), self.pd))
+                          % (st.get("pd"), self.pd))
             self.log(r.baseline)
             self.journal.event("wrong-firmware", want=self.pd)
             return r
@@ -448,7 +456,7 @@ class Campaign:
     def _clean_cycle(self):
         """Cold boot without any glitch.  An armed Pico would fire on it, so the
         Pico is disarmed first (an auto-arm stored with 'Q 1' is the operator's)."""
-        pico = getattr(self.world, "pico", None)
+        pico = self._pico()
         if pico is not None:
             try:
                 if pico.status().get("armed") == 1:
@@ -480,8 +488,9 @@ class Campaign:
                 return None
             n += 1
             try:
-                shot = self.world.pico.shot_result()
-                res = self.world.pico.rail_result()
+                pico = self._pico()
+                shot = pico.shot_result()
+                res = pico.rail_result()
             except (PicoError, OSError, AttributeError) as e:
                 r.outcome = "pico-unavailable: %s" % e
                 return None
@@ -498,7 +507,7 @@ class Campaign:
                 if res is None:
                     self.log("Pico не сработал (порог не достигнут) - снимаю с взведения")
                     try:
-                        self.world.pico.disarm()
+                        pico.disarm()
                     except (PicoError, OSError, AttributeError):
                         pass
                     r.outcome = "pico-never-fired"
