@@ -64,3 +64,15 @@ def test_campaign_runs_when_wiring_matches():
                     planner=Planner(rails=(1,)), pd="direct")
     assert camp.run().outcome == "fixed"
     assert w.pico.status()["pd"] == "direct"
+
+
+def test_iff_command_survives_erased_rows(tmp_path, capsys):
+    """The card on the stand (14.12.2026) has skipped rows in its IFF window."""
+    import json
+    from fix90 import cli, iff, ga102kf as kf
+    words = [0xFFFFFFFF] + iff.encode_write_dw(0x824310, 1) + [0xFFFFFFFF, 0xFFFFFFFF]
+    snap = tmp_path / "s.json"
+    snap.write_text(json.dumps({"rows": {str(kf.IFF_START + i): w for i, w in enumerate(words)}}), encoding="utf-8")
+    assert cli.main(["iff", "--snapshot", str(snap)]) == 0
+    out = capsys.readouterr().out
+    assert "WRITE_DW" in out and out.count("INVALID") == 3

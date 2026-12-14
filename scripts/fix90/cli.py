@@ -102,7 +102,7 @@ def cmd_iff(args):
         elif rec.op == iffmod.OP_MODIFY_DW:
             print("  строка %3d  MODIFY_DW 0x%08X &= 0x%08X |= 0x%08X" % (rec.row, rec.addr, rec.args[0], rec.args[1]))
         else:
-            print("  строка %3d  опкод 0x%02X (не декодирован)" % (rec.row, rec.op))
+            print("  строка %3d  %s (пропущена)" % (rec.row, rec.op))      # INVALID: erased row
     return 0
 
 
