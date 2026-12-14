@@ -12,7 +12,9 @@ class FakeBar0:
         self.s = {}
 
     def rd32(self, addr):                                  # writes read back (FUSEADDR must echo the row)
-        return self.s.get(addr, kf.STATE["IDLE"] << 16 if addr == kf.REG["FUSECTRL"] else 0)
+        if addr == kf.REG["FUSECTRL"]:                          # a command completes at once
+            return kf.STATE["IDLE"] << 16
+        return self.s.get(addr, 0)
 
     def wr32(self, addr, value):
         self.s[addr] = value & 0xFFFFFFFF
