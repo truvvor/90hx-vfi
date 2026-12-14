@@ -134,7 +134,11 @@ def cmd_snapshot(args):
     regs = {k: v for k, v in reads.items() if not k.startswith("row")}
     snap = {"bdf": args.bdf, "t": __import__("time").strftime("%Y-%m-%dT%H:%M:%S"), "reads": regs,
             "rows": {str(k[3:]): v for k, v in reads.items() if k.startswith("row")}}
-    print(_dump(snap, args.out) if not args.out else "записано %s (%d строк)" % (args.out, len(snap["rows"])))
+    if args.out:
+        _dump(snap, args.out)                     # the first stand run (14.12.2026) printed "written" without writing
+        print("записано %s (%d строк)" % (args.out, len(snap["rows"])))
+    else:
+        print(_dump(snap, None))
     return 0
 
 
