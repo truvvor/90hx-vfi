@@ -35,7 +35,7 @@ PREPARE_MIN_DROP = 20
 # Mirrors the dispatch table in firmware/90hx/pwmvid.c.  The contract test
 # keeps the two sides from drifting.
 # a q Q: rail-edge trigger (firmware/90hx/pwmvid.c, "rail-edge trigger").
-PROTOCOL_COMMANDS = frozenset("v d s c j J r g w y b p e z k m x n i a q Q".split())
+PROTOCOL_COMMANDS = frozenset("v d s c j J r g w y b p e z k m x n i a A q Q".split())   # A: fix90 deferred arm
 
 # Fields of the `glitch done` echo; they are the values the firmware used
 # after clamping (pw/gap >= 5, pulses 1..16, delay 0..5000, post 0..100000).

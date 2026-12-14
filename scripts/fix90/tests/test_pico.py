@@ -3,7 +3,7 @@ import pytest
 
 from fix90 import sim
 from fix90.campaign import Campaign
-from fix90.pico import DipRangeError, Pico, PicoError, RailParams, SimPico, parse_kv
+from fix90.pico import RAIL_USAGE, DipRangeError, Pico, PicoError, RailParams, SimPico, parse_kv
 
 
 def test_rail_params_roundtrip_and_limits():
@@ -111,8 +111,8 @@ def test_sim_pico_mirrors_the_firmware():
     assert bare.cmd("a 1 300 350 50 3 50 300 2") == ["err calib-mode (store a stock CCR with 'w' first)"]
     assert bare.cmd("Q 1") == ["err calib-mode (store a stock CCR with 'w' first)"]
     bare.flash = "valid"
-    assert bare.cmd("Q 1") == ["err not-armed (arm with 'a' first)"]
-    assert bare.cmd("Q 2") == ["err usage Q 1 [n] | Q 0"]
+    assert bare.cmd("Q 1") == ["err not-armed (arm with 'a' or 'A' first, or pass the a-arguments)"]
+    assert bare.cmd("Q 2") == ["err usage Q 1 [n [a-args]] | Q 0"]
     assert bare.cmd("Q 0")[0].startswith("slot auto=0 left=0")
     assert bare.store_stock() == {"ccr": 90, "rst": "hz"}                  # 'w': one call leaves the calibration mode
     assert bare.status()["flash"] == "valid" and bare.status()["mode"] == "normal"
@@ -138,6 +138,45 @@ def test_sim_pico_mirrors_the_firmware():
     assert min(t.samples[1500 + d:1500 + d + 125]) < t.samples[1499] * 2 // 3 and max(t.samples) <= 4095
     assert t.us(1500) == 0.0 and t.us(0) == -3000.0 and t.us(3649) == 4298.0
     assert p.cmd("q") == ["err not-armed"]
+
+
+def test_deferred_arm_waits_for_the_switch_off():
+    w = sim.SimWorld()
+    p = w.pico
+    assert p.status()["armed"] == 0 and p.rail_high          # the card is up and idle
+    out = p.deferred_arm(RailParams(src=0, mask=1))
+    assert (out["src"], out["mask"], out["thr_mv"]) == (0, 1, 300)
+    st = p.status()
+    assert (st["armed"], st["waitlow"], st["fired"]) == (1, 1, 0)    # nothing fires while the card is on
+    w.power_cycle(None)                        # off, then on: the deferred trigger fires
+    st = p.status()
+    assert (st["armed"], st["fired"], st["waitlow"]) == (0, 1, 0)
+    assert p.shot_result()["mask"] == 1
+    p.deferred_arm(RailParams())               # again on a powered card ...
+    assert p.disarm() == ["rail disarmed"]
+    w.power_cycle(None)
+    assert p.status()["fired"] == 0 and w.last["state"] == "clean"   # ... disarmed: a clean cycle
+
+
+def test_auto_arm_with_arguments_needs_no_armed_trigger():
+    p = SimPico()
+    p.flash = "valid"
+    p.rail_high = True                          # stand is on: 'a' is impossible, 'Q 1 n <a-args>' is not
+    slot = p.auto_arm(5, RailParams(src=0, thr_mv=300, delay_us=800, width_us=200, count=1, mask=1))
+    assert (slot["auto"], slot["left"], slot["src"], slot["delay"], slot["width"], slot["count"], slot["mask"]) == (
+        1, 5, 0, 800, 200, 1, 1)
+    st = p.status()
+    assert (st["auto"], st["left"], st["armed"]) == (1, 5, 0)   # stored only: nothing is armed now
+    assert p.cmd("Q 1 5 0 300 800 200 1 50 300 2 1") == ["err dip-range 2..218"]
+    assert p.cmd("Q 1 5 0 300 800") == ["err usage Q 1 n " + RAIL_USAGE]      # too few arguments
+    assert p.cmd("Q 1 5 2 300 800 200 1 50 300 2")[0] == "err src-range 0..1"
+    assert p.cmd("Q 1 300 800 200 1 50 300 2") == ["err usage Q 1 n " + RAIL_USAGE]   # n forgotten
+    try:
+        p.auto_arm(5, RailParams(width_us=5000))
+        raise AssertionError("out of range accepted")
+    except PicoError:
+        pass
+    assert p.auto_arm_off()["auto"] == 0
 
 
 def test_arm_refuses_while_the_card_is_powered():

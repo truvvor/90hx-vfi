@@ -215,6 +215,8 @@ def cmd_pico(args):
             print(json.dumps(p.status(), ensure_ascii=False, indent=1))
         elif args.action == "arm":
             print(p.arm(RailParams.parse("a " + " ".join(args.args))))
+        elif args.action == "darm":
+            print(p.deferred_arm(RailParams.parse("a " + " ".join(args.args))))
         elif args.action == "disarm":
             print(p.disarm())
         elif args.action == "store":
@@ -224,7 +226,8 @@ def cmd_pico(args):
         elif args.action == "shot":
             print(p.shot_result())
         elif args.action == "auto":
-            print(p.auto_arm(int(args.args[0]) if args.args else None))
+            rail = RailParams.parse("a " + " ".join(args.args[1:])) if len(args.args) > 1 else None
+            print(p.auto_arm(int(args.args[0]) if args.args else None, rail))
         elif args.action == "autooff":
             print(p.auto_arm_off())
         else:
@@ -272,7 +275,7 @@ def build_parser():
                    help="do not call the upstream restore_config when BAR0 is dead after a power cycle")
     p.set_defaults(fn=cmd_campaign)
     p = sub.add_parser("pico"); p.add_argument("--port", required=True)
-    p.add_argument("action", choices=["status", "arm", "disarm", "result", "shot", "trace", "store", "auto", "autooff"])
+    p.add_argument("action", choices=["status", "arm", "darm", "disarm", "result", "shot", "trace", "store", "auto", "autooff"])
     p.add_argument("args", nargs="*")
     p.set_defaults(fn=cmd_pico)
     return ap

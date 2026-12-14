@@ -34,9 +34,16 @@
 //   y                             dump the last glitch ADC capture (t=0 aligned)
 //   b                             reboot into BOOTSEL
 //   a <src> <thr_mv> <delay_us> <width_us> <count> <gap_us> <post_us> <mask> [dip_ccr]
-//                                 arm the rail-edge trigger (one shot)
+//                                 arm the rail-edge trigger (one shot); the rail must
+//                                 be low, i.e. the card is switched off
+//   A <same args>                 the same, but a rail that is high now is accepted: the
+//                                 trigger waits for it to fall, then fires on the next
+//                                 rise through thr_mv (the stand is switched off after
+//                                 arming; the Pico keeps its power)
 //   q                             disarm the rail-edge trigger
 //   Q 1 [n] | Q 0                 keep (n armed boots) / clear auto-arm in the flash slot
+//   Q 1 n <same args>             store an auto-arm without an armed trigger: nothing is
+//                                 fired now, the next n boots of the Pico arm themselves
 //
 // Rail-edge trigger (section below): t = 0 is the sample where the chosen
 // rail (0 = NVVDD, 1 = MSVDD) rises through thr_mv, i.e. a cold power-on.
@@ -730,6 +737,7 @@ static bool rail_armed;
 static bool rail_fired;              // a result line is waiting in 'v'
 static bool rail_auto_boot;          // this arm came from the flash slot
 static bool rail_auto_skipped;       // boot: the rail was already high
+static bool rail_wait_low;            // 'A': the rail is high now; wait for it to fall first
 static bool rail_slot_saved = true;
 static char rail_result[192];
 static uint32_t rail_thr;            // threshold in ADC counts
@@ -819,13 +827,16 @@ static void rail_stop_capture(void) {
 }
 
 // 0 = armed, 1 = the rail is already above the threshold, 2 = no capture.
-static int rail_arm(const rail_cfg_t *c, bool automatic) {
+// defer: a rail above the threshold is not an error; the trigger then waits
+// for it to fall first ('A').
+static int rail_arm(const rail_cfg_t *c, bool automatic, bool defer) {
     uint ch = c->src ? MSVDD_ADC_CH : NVVDD_ADC_CH;
     uint32_t thr = mv_to_counts(c->thr_mv);
     adc_run(false);
     adc_select_input(ch);
     uint32_t now = adc_avg_ms(5, NULL);
-    if (now >= thr) {
+    rail_wait_low = now >= thr;
+    if (rail_wait_low && !defer) {
         adc_select_input(NVVDD_ADC_CH);
         return 1;
     }
@@ -923,35 +934,62 @@ static void rail_poll(void) {
         return;
     }
     uint32_t now = trace_written();
-    if (now == rail_seen) return;
+    if (now == rail_seen) {
+        // The DMA count lasts about 400 s (0x0FFFFFFF samples).  A trigger that has
+        // outlived it gets a fresh capture: nothing before the crossing matters.
+        if (now == TRACE_COUNT_INIT &&
+            !rail_start_capture(rail_cfg.src ? MSVDD_ADC_CH : NVVDD_ADC_CH)) rail_armed = false;
+        return;
+    }
     rail_seen = now;
     uint32_t idx = now - 1u;
-    if ((trace_buf[idx & TRACE_MASK] & 0xFFFu) < rail_thr) return;
+    if ((trace_buf[idx & TRACE_MASK] & 0xFFFu) < rail_thr) {
+        rail_wait_low = false;     // the rail has been below thr: its next rise is a power-on
+        return;
+    }
+    if (rail_wait_low) return;    // 'A' while the rail was high: wait for the switch-off
     rail_fire(idx);
 }
 
-static void cmd_rail_arm(char *line) {
-    long v[9] = { 0 };
-    int got = sscanf(line + 1, "%ld %ld %ld %ld %ld %ld %ld %ld %ld",
-                     &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8]);
-    if (got < (int)RAIL_ARGS) {
-        printf("err usage " RAIL_USAGE "\n");
-        return;
+
+// The arguments of 'a' that follow the first `skip` blank-separated fields of
+// the line.  Returns the number of fields read (0 = none) or -1 after printing
+// a range error.
+static int rail_parse(char *line, int skip, rail_cfg_t *c) {
+    char *p = line;
+    for (int i = 0; i < skip && p; i++) {
+        p = strchr(p, ' ');
+        if (p) p++;
     }
-    rail_cfg_t c;
-    uint16_t *f = (uint16_t *)&c;
+    long v[9] = { 0 };
+    int got = p ? sscanf(p, "%ld %ld %ld %ld %ld %ld %ld %ld %ld",
+                        &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8]) : 0;
+    if (got <= 0) return 0;
+    if (got < (int)RAIL_ARGS) return got;      // the caller decides whether that is a usage error
+    uint16_t *f = (uint16_t *)c;
     for (size_t i = 0; i < RAIL_ARGS; i++) {
         if (v[i] < (long)rail_lo[i] || v[i] > (long)rail_hi[i]) {
             printf("err %s-range %u..%u\n", rail_name[i], rail_lo[i], rail_hi[i]);
-            return;
+            return -1;
         }
         f[i] = (uint16_t)v[i];
     }
     if (got > (int)RAIL_ARGS && (v[RAIL_ARGS] < (long)CCR_MIN || v[RAIL_ARGS] >= (long)CCR_MAX)) {
         printf("err dip-range %u..%u\n", CCR_MIN, CCR_MAX - 1u);
+        return -1;
+    }
+    c->dip = got > (int)RAIL_ARGS ? (uint16_t)v[RAIL_ARGS] : (uint16_t)CCR_MIN;
+    return got;
+}
+
+// 'a': the rail must be low.  'A' (defer): a high rail is accepted, see rail_poll.
+static void cmd_rail_arm(char *line, bool defer) {
+    rail_cfg_t c;
+    int got = rail_parse(line, 1, &c);
+    if (got < (int)RAIL_ARGS) {
+        printf("err usage " RAIL_USAGE "\n");
         return;
     }
-    c.dip = got > (int)RAIL_ARGS ? (uint16_t)v[RAIL_ARGS] : (uint16_t)CCR_MIN;
     if (rail_armed) {
         printf("err already-armed\n");
         return;
@@ -960,7 +998,7 @@ static void cmd_rail_arm(char *line) {
         printf("err calib-mode (store a stock CCR with 'w' first)\n");
         return;
     }
-    int rc = rail_arm(&c, false);
+    int rc = rail_arm(&c, false, defer);
     if (rc == 1) {
         printf("err rail-already-high (src=%u reads above thr_mv=%u; power the card off first)\n",
                c.src, c.thr_mv);
@@ -973,6 +1011,8 @@ static void cmd_rail_arm(char *line) {
     rail_fired = false;
     printf("rail armed src=%u thr_mv=%u delay=%u width=%u count=%u gap=%u post=%u mask=%u dip=%u\n",
            c.src, c.thr_mv, c.delay_us, c.width_us, c.count, c.gap_us, c.post_us, c.mask, c.dip);
+    if (rail_wait_low)
+        printf("rail high now: the trigger waits until it falls (card off), then fires on its rise\n");
     printf("ok\n");
 }
 
@@ -993,7 +1033,7 @@ static void cmd_rail_persist(char *line) {
     long on = 0, n = RAIL_AUTO_DEFAULT;
     int got = sscanf(line + 1, "%ld %ld", &on, &n);
     if (got < 1 || (on != 0 && on != 1)) {
-        printf("err usage Q 1 [n] | Q 0\n");
+        printf("err usage Q 1 [n [a-args]] | Q 0\n");
         return;
     }
     if (!stock_valid) {
@@ -1001,14 +1041,21 @@ static void cmd_rail_persist(char *line) {
         return;
     }
     stock_slot_t want;
+    rail_cfg_t cfg = rail_cfg;     // the armed configuration, or "Q 1 n <a-args>"
     if (on) {
-        if (!rail_armed) {
-            printf("err not-armed (arm with 'a' first)\n");
+        int args = rail_parse(line, 3, &cfg);
+        if (args < 0) return;                         // range error, printed
+        if (args > 0 && args < (int)RAIL_ARGS) {
+            printf("err usage Q 1 n " RAIL_USAGE "\n");
+            return;
+        }
+        if (args == 0 && !rail_armed) {
+            printf("err not-armed (arm with 'a' or 'A' first, or pass the a-arguments)\n");
             return;
         }
         if (n < 1) n = 1;
         if (n > (long)RAIL_AUTO_MAX) n = RAIL_AUTO_MAX;
-        want = slot_build(stock_ccr, 1u, (uint16_t)n, &rail_cfg);
+        want = slot_build(stock_ccr, 1u, (uint16_t)n, &cfg);
     } else {
         want = slot_build(stock_ccr, 0u, 0u, NULL);
     }
@@ -1020,12 +1067,12 @@ static void cmd_rail_persist(char *line) {
     rail_slot_saved = true;
     stock_auto = on != 0;
     stock_left = want.auto_left;
-    stock_rail = rail_cfg;
+    stock_rail = cfg;
     printf("slot auto=%u left=%u ccr=%u src=%u thr_mv=%u delay=%u width=%u count=%u gap=%u "
            "post=%u mask=%u dip=%u\n",
-           stock_auto ? 1u : 0u, stock_left, stock_ccr, rail_cfg.src, rail_cfg.thr_mv,
-           rail_cfg.delay_us, rail_cfg.width_us, rail_cfg.count, rail_cfg.gap_us,
-           rail_cfg.post_us, rail_cfg.mask, rail_cfg.dip);
+           stock_auto ? 1u : 0u, stock_left, stock_ccr, cfg.src, cfg.thr_mv,
+           cfg.delay_us, cfg.width_us, cfg.count, cfg.gap_us,
+           cfg.post_us, cfg.mask, cfg.dip);
     printf("ok\n");
 }
 
@@ -1045,9 +1092,9 @@ static void cmd_status(void) {
            (unsigned long)last_adc, (unsigned long)mv,
            stock_ccr, stock_valid ? "valid" : "none",
            rst_held ? "low" : "hz");
-    printf(" armed=%u fired=%u auto=%u left=%u now=%lu\n",
+    printf(" armed=%u fired=%u auto=%u left=%u now=%lu waitlow=%u\n",
            rail_armed ? 1u : 0u, rail_fired ? 1u : 0u, stock_auto ? 1u : 0u,
-           stock_left, (unsigned long)now);
+           stock_left, (unsigned long)now, rail_armed && rail_wait_low ? 1u : 0u);
     printf(" pd=%s\n", PD_WIRING);
     if (stock_auto && !rail_slot_saved) printf("slot-flash-stale\n");
     if (rail_fired) printf("rail %s\n", rail_result);
@@ -1432,7 +1479,8 @@ static void dispatch(char *line) {
     case 'w': cmd_persist(); break;
     case 'y': cmd_trace(); break;
     case 'b': cmd_bootsel(); break;
-    case 'a': cmd_rail_arm(line); break;
+    case 'a': cmd_rail_arm(line, false); break;
+    case 'A': cmd_rail_arm(line, true); break;
     case 'q': cmd_rail_disarm(); break;
     case 'Q': cmd_rail_persist(line); break;
     default:  printf("err unknown\n"); break;
@@ -1463,18 +1511,18 @@ int main(void) {
     calib_mode = !stock_valid;
     if (calib_mode) rst_low();  // no slot: hold the card in reset until J
     adc_setup();
-    last_adc = adc_avg_ms(10, NULL);
-
-    // Armed from the slot before USB: a cycle that removes +5VSB brings the
-    // RP2350 up long before the VRM of the card, so the crossing is still seen.
-    if (stock_valid && stock_auto) rail_auto_skipped = rail_arm(&stock_rail, true) != 0;
+    // Armed from the slot before USB and before the first 10 ms average: a cycle
+    // that removes +5VSB brings the RP2350 up long before the VRM of the card,
+    // so the crossing is still seen.
+    if (stock_valid && stock_auto) rail_auto_skipped = rail_arm(&stock_rail, true, false) != 0;
+    if (!rail_armed) last_adc = adc_avg_ms(10, NULL);
 
     stdio_init_all();
     printf("\npwmvid 90hx wrap=%u clk=%luMHz mode=%s stock=%u(%s) pd=%s\n",
            PWM_WRAP, (unsigned long)(clock_get_hz(clk_sys) / 1000000u),
            calib_mode ? "calib" : "normal", stock_ccr,
            stock_valid ? "flash" : "none", PD_WIRING);
-    printf("commands: v d s c p e j J r g z k m x n w y b i a q Q\n");
+    printf("commands: v d s c p e j J r g z k m x n w y b i a A q Q\n");
     if (rail_armed)
         printf("rail trigger armed from flash (left=%u src=%u thr_mv=%u): q disarms\n",
                stock_left, rail_cfg.src, rail_cfg.thr_mv);

@@ -9,10 +9,15 @@ New firmware function (this fork): a *rail-edge trigger* for cold power-on.
   The Pico never touches PEX_RST* in this mode.  It fires once per arm; a crossing
   seen more than 500 us after it happened (late_us) is not fired at all
   (skipped=1), and the Pico disarms itself either way.
+    A <same args>    like 'a', but a rail that is high now is accepted: the trigger
+                 waits for the card to be switched off, then fires on the next power-on
+                 (a Pico that keeps its power while the stand is switched off)
     q            disarm
     Q 1 [n] | Q 0   store/clear the armed configuration as an auto-arm for n boots
-    v            status; carries armed=/fired=/auto=/left=/now= and, after a shot,
-                 the "rail ..." result line
+    Q 1 n <a-args>   store an auto-arm without an armed trigger: for a Pico that boots
+                 together with the stand and arms itself before USB is up
+    v            status; carries armed=/fired=/auto=/left=/now=/waitlow= and, after a
+                 shot, the "rail ..." result line
     y            ADC capture around the trigger
 Every command ends with "ok" or "err <reason>", as in the upstream firmware.
 
@@ -60,8 +65,12 @@ class RailParams:
     post_us: int = 300
     mask: int = 2
 
+    def args(self):
+        """The eight fixed fields as the firmware reads them after 'a' or 'Q 1 n'."""
+        return " ".join(str(getattr(self, f)) for f in RAIL_FIELDS)
+
     def cmd(self):
-        return "a " + " ".join(str(getattr(self, f)) for f in RAIL_FIELDS)
+        return "a " + self.args()
 
     def as_dict(self):
         return asdict(self)
@@ -167,6 +176,16 @@ class PicoBase:
             raise PicoError("rail parameters out of range: %r" % (bad,))
         return parse_kv(self._ok(p.cmd())[0])
 
+    def deferred_arm(self, p: RailParams):
+        """'A': like arm(), but a rail that is high now is accepted: the trigger waits
+        for the card to be switched off and fires on its next power-on.  For a Pico
+        that keeps its power while the stand is switched off.  Older firmware
+        answers 'err unknown'."""
+        bad = p.problems()
+        if bad:
+            raise PicoError("rail parameters out of range: %r" % (bad,))
+        return parse_kv(self._ok("A " + p.args())[0])
+
     def disarm(self):
         return self._ok("q")
 
@@ -175,11 +194,18 @@ class PicoBase:
         mode (no slot); one 'w' leaves it, which 'a' and 'Q' require."""
         return parse_kv(self._ok("w")[0])
 
-    def auto_arm(self, boots=None):
-        """'Q 1 [n]': keep the armed configuration in the flash slot, so that the
-        next n Pico boots arm the trigger before USB is up (cycles that also
-        remove +5VSB).  Needs a stored stock CCR and an armed trigger."""
-        return parse_kv(self._ok("Q 1" + ("" if boots is None else " %d" % boots))[0])
+    def auto_arm(self, boots=None, rail=None):
+        """'Q 1 [n] [a-args]': keep the configuration in the flash slot, so that the
+        next n Pico boots arm the trigger before USB is up (a Pico powered from
+        the stand boots together with it).  Needs a stored stock CCR and either
+        an armed trigger ('a' / 'A') or the full 'a' arguments in the rail argument."""
+        line = "Q 1" + ("" if boots is None else " %d" % boots)
+        if rail is not None:
+            bad = rail.problems()
+            if bad:
+                raise PicoError("rail parameters out of range: %r" % (bad,))
+            line += " " + rail.args()
+        return parse_kv(self._ok(line)[0])
 
     def auto_arm_off(self):
         """'Q 0': clear the stored auto-arm.  Obligatory after a campaign."""
@@ -266,6 +292,7 @@ class SimPico(PicoBase):
         self.auto = False           # 'Q 1': an auto-arm is stored in the flash slot
         self.left = 0               # armed boots left in the slot
         self.rail_high = False      # the watched rail is above thr_mv: 'a' refuses
+        self.wait_low = False       # 'A' on a powered card: fires after the next switch-off
         self.now = 0                # newest ADC sample while a capture runs
 
     def cmd(self, line):
@@ -273,9 +300,9 @@ class SimPico(PicoBase):
         if not p:
             return ["err empty"]
         c = p[0]
-        if c == "a":
+        if c in ("a", "A"):
             try:
-                cfg, dip = RailParams.parse(line, with_dip=True)
+                cfg, dip = RailParams.parse("a" + line[1:], with_dip=True)     # the 'A' line as the 'a' parser reads it
             except UsageError:
                 return ["err usage " + RAIL_USAGE]
             except ValueError as e:                       # FieldRangeError / DipRangeError
@@ -284,15 +311,19 @@ class SimPico(PicoBase):
                 return ["err already-armed"]
             if self.flash != "valid":
                 return ["err calib-mode (store a stock CCR with 'w' first)"]
-            if self.rail_high:
+            if self.rail_high and c == "a":
                 return ["err rail-already-high (src=%d reads above thr_mv=%d; power the card off first)"
                         % (cfg.src, cfg.thr_mv)]
             self.cfg, self.armed = cfg, True
+            self.wait_low = c == "A" and self.rail_high
             self.dip = dip
             self.fired = False
             self.result = None
             self.now = 0
-            return ["rail armed " + self._cfg_text(cfg) + " dip=%d" % self.dip, "ok"]
+            out = ["rail armed " + self._cfg_text(cfg) + " dip=%d" % self.dip]
+            if self.wait_low:
+                out.append("rail high now: the trigger waits until it falls (card off), then fires on its rise")
+            return out + ["ok"]
         if c == "q":
             if not self.armed:
                 return ["err not-armed"]
@@ -304,25 +335,38 @@ class SimPico(PicoBase):
         if c == "Q":
             on = p[1] if len(p) > 1 else ""
             if on not in ("0", "1"):
-                return ["err usage Q 1 [n] | Q 0"]
+                return ["err usage Q 1 [n [a-args]] | Q 0"]
             if self.flash != "valid":
                 return ["err calib-mode (store a stock CCR with 'w' first)"]
+            cfg, dip = self.cfg, self.dip
             if on == "1":
-                if not self.armed:
-                    return ["err not-armed (arm with 'a' first)"]
+                if len(p) > 3:                       # "Q 1 n <a-args>": no armed trigger needed
+                    if len(p) < 11:
+                        return ["err usage Q 1 n " + RAIL_USAGE]
+                    try:
+                        cfg, dip = RailParams.parse("a " + " ".join(p[3:]), with_dip=True)
+                    except UsageError:
+                        return ["err usage Q 1 n " + RAIL_USAGE]
+                    except ValueError as e:
+                        return ["err " + str(e)]
+                    if not self.armed:
+                        self.cfg = cfg
+                elif not self.armed:
+                    return ["err not-armed (arm with 'a' or 'A' first, or pass the a-arguments)"]
                 self.auto = True
                 self.left = min(1000, max(1, int(p[2]) if len(p) > 2 and p[2].isdigit() else 20))
             else:
                 self.auto, self.left = False, 0
             return ["slot auto=%d left=%d ccr=%d %s dip=%d" % (
-                int(self.auto), self.left, self.ccr, self._cfg_text(self.cfg) if self.cfg else "",
-                self.dip), "ok"]
+                int(self.auto), self.left, self.ccr, self._cfg_text(cfg) if cfg else "",
+                dip), "ok"]
         if c == "v":
             st = ("pwmvid clk=150MHz mode=%s wrap=221 ccr=%d duty=%d.%02d%% adc=0 mv=0 stock=%d flash=%s "
-                  "rst=%s armed=%d fired=%d auto=%d left=%d now=%d" % (
+                  "rst=%s armed=%d fired=%d auto=%d left=%d now=%d waitlow=%d" % (
                       "normal" if self.flash == "valid" else "calib", self.ccr, self.ccr * 100 // 222,
                       (self.ccr * 10000 // 222) % 100, self.stock, self.flash, self.rst, self.armed,
-                      int(self.fired), int(self.auto), self.left, self.now))
+                      int(self.fired), int(self.auto), self.left, self.now,
+                      int(self.armed and self.wait_low)))
             out = [st] if self.pd is None else [st, "pd=%s" % self.pd]
             if self.fired and self.result:
                 out.append("rail " + self.result)
