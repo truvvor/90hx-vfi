@@ -22,7 +22,7 @@ from .fuseregs import FuseRegs
 from .pico import RailParams, SimPico
 
 BADF = 0xBADF0000
-ID_REG = (kf.DEVID[0] << 16) | kf.DEVID[1]
+ID_REG = 0xB72000A1                     # M: PMC_BOOT_0 of the card on the stand (GA10x arch 0xB7, rev A1)
 
 # option readout register -> (PRI row, bit); the RED copy is row + 1 (C)
 OPTION_READOUTS = {

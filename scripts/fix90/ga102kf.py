@@ -70,7 +70,15 @@ STATE = {"RESET": 0, "POST_RESET": 1, "LOAD_ROW0": 2, "LOAD_ROW1": 3, "IDLE": 4,
          "FUSE_SRC_SETUP": 9, "WRITE_SETUP": 0xA, "WRITE_ADDR_SETUP": 0xB,
          "WRITE_PROGRAM": 0xC, "WRITE_ADDR_HOLD": 0xD, "FUSE_SRC_HOLD": 0xE}  # H
 CRC_OK = 0x55                             # M  low byte of CRC_STATUS on a healthy boot
-PCI_ID = (DEVID[0] << 16) | DEVID[1]       # BAR0 + 0 on a healthy link; anything else = unreadable
+PCI_ID = (DEVID[0] << 16) | DEVID[1]       # sysfs vendor:device; NOT what BAR0 + 0 holds
+PMC_ARCH = 0xB7                            # M  PMC_BOOT_0[31:24]: GA10x family (GA100 = 0x17)
+
+
+def link_ok(value):
+    """BAR0 + 0 answered on a readable link: arch byte GA10x.  All ones,
+    0xBADF5040 and 0xBADF1020 carry another arch byte.  (First stand run,
+    14.12.2026: a healthy card read 0xB72000A1 and was called "lost".)"""
+    return (value >> 24) & 0xFF == PMC_ARCH
 
 # ---------------------------------------------------------------- raw-row facts
 STOCK_ROWS_0_3 = [0x09AABD17, 0x09AABD17, 0xA5CE954C, 0xA5CE954C]       # M  identical on both cards

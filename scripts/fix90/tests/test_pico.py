@@ -232,7 +232,7 @@ def test_real_world_arms_only_after_the_rail_is_low():
             pass
 
         def rd32(self, addr):
-            return 0x10DE220D
+            return 0xB72000A1
 
     class Pic(SimPico):
         def cmd(self, line):
@@ -287,7 +287,7 @@ def test_real_world_restores_a_dead_bar_after_a_power_cycle():
             self.closed = 0
 
         def rd32(self, addr):
-            return 0x10DE220D if state["alive"] else 0xFFFFFFFF
+            return 0xB72000A1 if state["alive"] else 0xFFFFFFFF
 
         def close(self):
             self.closed += 1

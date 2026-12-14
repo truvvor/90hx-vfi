@@ -79,7 +79,7 @@ class Verdict:
 
 def classify(reads):
     v = Verdict("stock", reads=dict(reads))
-    if reads.get("PCIE_ID") != kf.PCI_ID:                  # all ones / 0xbadf5040 / 0xbadf1020
+    if not kf.link_ok(reads.get("PCIE_ID", 0xFFFFFFFF)):  # all ones / 0xbadf5040 / 0xbadf1020: other arch byte
         v.state = "lost"
         v.notes.append("BAR0 unreadable: PCI ID reads 0x%08X" % (reads.get("PCIE_ID") or 0))
         return v

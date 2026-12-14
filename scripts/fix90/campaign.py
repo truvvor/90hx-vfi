@@ -214,12 +214,12 @@ class RealWorld:
         return st.get("now", 4095) < thr_mv * 4095 // 3300 * 3 // 4
 
     def _card_back(self):
-        """True when a fresh BAR0 mapping answers with the PCI ID.  A mapping that
+        """True when a fresh BAR0 mapping answers with the GA10x arch byte.  A mapping that
         only "does not raise" is not enough: all ones means the card is away or
         its memory decode is off."""
         try:
             self._open_bar()
-            if self.bar.rd32(0) == kf.PCI_ID:
+            if kf.link_ok(self.bar.rd32(0)):
                 return True
         except (Bar0Error, OSError):
             pass
@@ -235,7 +235,7 @@ class RealWorld:
             return False
         try:
             self._open_bar()
-            if self.bar.rd32(0) == kf.PCI_ID:
+            if kf.link_ok(self.bar.rd32(0)):
                 self.log("BAR0 не отвечал после цикла: восстановлен (BAR0 и бит MEMORY в config space)")
                 return True
         except (Bar0Error, OSError):
