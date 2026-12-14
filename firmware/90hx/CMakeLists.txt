@@ -44,6 +44,11 @@ endif()
 set(FB_INJ_ACTIVE_LOW 0 CACHE STRING "FB injector active-low: 0=series diode/N-MOS (bench), 1=high-side PNP/P-MOS")
 target_compile_definitions(pwmvid PRIVATE FB_INJ_ACTIVE_LOW=${FB_INJ_ACTIVE_LOW})
 message(STATUS "FB injector active-low: ${FB_INJ_ACTIVE_LOW}")
+# REFIN pull-down wiring: 0 (default) = the pin drives the gate of an N-MOS/NPN;
+# 1 = no transistor, pin -> R_pd -> REFIN (pad interlocked: low or high-Z only).
+set(FIX90_PD_DIRECT 0 CACHE STRING "REFIN pull-down: 0=gate of N-MOS/NPN, 1=direct GPIO through R_pd")
+target_compile_definitions(pwmvid PRIVATE PD_DIRECT=${FIX90_PD_DIRECT})
+message(STATUS "REFIN pull-down direct: ${FIX90_PD_DIRECT}")
 target_link_libraries(pwmvid
     pico_stdlib
     hardware_pwm

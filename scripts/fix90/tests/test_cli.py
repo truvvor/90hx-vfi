@@ -38,3 +38,29 @@ def test_single_rail_campaign_sweeps_that_rail_only():
     rep = camp.run()
     assert rep.outcome == "fixed" and rep.sim is True
     assert {key[0] for key in camp.planner.seen} == {1}
+
+
+def test_campaign_pd_argument():
+    ap = build_parser()
+    args = ap.parse_args(["campaign", "--bdf", "0000:01:00.0", "--port", "COM9",
+                          "--rails", "1", "--pd", "direct"])
+    assert args.pd == "direct" and args.rails == (1,)
+    assert ap.parse_args(["campaign", "--bdf", "0000:01:00.0", "--port", "COM9"]).pd is None
+    with pytest.raises(SystemExit):
+        ap.parse_args(["campaign", "--bdf", "0000:01:00.0", "--port", "COM9", "--pd", "both"])
+
+
+def test_campaign_stops_on_other_firmware_wiring():
+    rep = Campaign(SimWorld(seed=1), "row200", execute=False, budget=40, log=quiet, pd="direct").run()
+    assert rep.outcome == "wrong-firmware" and "pd='gate'" in rep.baseline
+    # a firmware that does not report the field is refused as well
+    rep = Campaign(SimWorld(seed=1, pd=None), execute=False, log=quiet, pd="gate").run()
+    assert rep.outcome == "wrong-firmware"
+
+
+def test_campaign_runs_when_wiring_matches():
+    w = SimWorld(seed=1, pd="direct")
+    camp = Campaign(w, "row200", execute=True, budget=40, log=quiet,
+                    planner=Planner(rails=(1,)), pd="direct")
+    assert camp.run().outcome == "fixed"
+    assert w.pico.status()["pd"] == "direct"

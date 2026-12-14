@@ -39,6 +39,23 @@
 #define PIN_MSVDD_PD   7
 #define PIN_PEX_SENSE  8
 
+// How the pull-down pin meets REFIN (build-time: CMake FIX90_PD_DIRECT):
+//   PD_DIRECT 0 (default): pin -> gate/base of a logic-level N-MOS or NPN,
+//       drain/collector -> R_pd -> REFIN.  High = on, high-Z = off; the gate
+//       pull-down on the board keeps the switch off in reset and unpowered.
+//   PD_DIRECT 1: no transistor, pin -> R_pd -> REFIN.  Low = on.  The IO bank
+//       interlocks the pad (OUT overridden LOW, OE forced off between pulses),
+//       so no software path can put 3.3 V on REFIN.  With the Pico unpowered
+//       the pad's protection diode loads REFIN through R_pd.
+#ifndef PD_DIRECT
+#define PD_DIRECT 0
+#endif
+#if PD_DIRECT
+#define PD_WIRING "direct"
+#else
+#define PD_WIRING "gate"
+#endif
+
 // I2C to the VRM (external pull-ups; read-only).  Hardware I2C pins on the
 // same controller (i2c0 or i2c1):
 //   i2c0: SDA = GP % 4 == 0 (0, 4, 8, ...),  SCL = GP % 4 == 1 (1, 5, 9, ...)

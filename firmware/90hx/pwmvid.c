@@ -759,17 +759,30 @@ static uint32_t trace_written(void) {
     return TRACE_COUNT_INIT - trace_remaining();
 }
 
-// REFIN pull-down actuator: the pin drives the gate of a logic-level N-MOS,
-// drain -> R_pd -> REFIN.  High = on, high-Z = off; the gate pull-down on the
-// board keeps the FET off while the Pico is in reset or unpowered.
+// REFIN pull-down actuator.
+//   PD_DIRECT 0: the pin drives the gate of a logic-level N-MOS, drain -> R_pd ->
+//   REFIN.  High = on, high-Z = off; the gate pull-down on the board keeps the
+//   FET off while the Pico is in reset or unpowered.
+//   PD_DIRECT 1: no transistor, pin -> R_pd -> REFIN.  Low = on.  The IO bank
+//   interlocks the pad: OUT is overridden LOW for good and OE is forced off
+//   between pulses, so no software path can put 3.3 V on REFIN.
 static void pd_init(uint pin) {
     gpio_init(pin);
     gpio_disable_pulls(pin);
+#if PD_DIRECT
+    gpio_put(pin, 0);
+    gpio_set_outover(pin, GPIO_OVERRIDE_LOW);
+    gpio_set_oeover(pin, GPIO_OVERRIDE_LOW);
+#else
     gpio_set_drive_strength(pin, GPIO_DRIVE_STRENGTH_12MA);
     gpio_set_dir(pin, GPIO_IN);
+#endif
 }
 
 static inline void pd_set(uint pin, bool on) {
+#if PD_DIRECT
+    gpio_set_oeover(pin, on ? GPIO_OVERRIDE_HIGH : GPIO_OVERRIDE_LOW);
+#else
     if (on) {
         gpio_put(pin, 1);
         gpio_set_dir(pin, GPIO_OUT);
@@ -777,6 +790,7 @@ static inline void pd_set(uint pin, bool on) {
         gpio_set_dir(pin, GPIO_IN);
         gpio_disable_pulls(pin);
     }
+#endif
 }
 
 // PEX_RST* of the card through 10k: an input only, never driven.
@@ -1034,6 +1048,7 @@ static void cmd_status(void) {
     printf(" armed=%u fired=%u auto=%u left=%u now=%lu\n",
            rail_armed ? 1u : 0u, rail_fired ? 1u : 0u, stock_auto ? 1u : 0u,
            stock_left, (unsigned long)now);
+    printf(" pd=%s\n", PD_WIRING);
     if (stock_auto && !rail_slot_saved) printf("slot-flash-stale\n");
     if (rail_fired) printf("rail %s\n", rail_result);
     printf("ok\n");
@@ -1455,10 +1470,10 @@ int main(void) {
     if (stock_valid && stock_auto) rail_auto_skipped = rail_arm(&stock_rail, true) != 0;
 
     stdio_init_all();
-    printf("\npwmvid 90hx wrap=%u clk=%luMHz mode=%s stock=%u(%s)\n",
+    printf("\npwmvid 90hx wrap=%u clk=%luMHz mode=%s stock=%u(%s) pd=%s\n",
            PWM_WRAP, (unsigned long)(clock_get_hz(clk_sys) / 1000000u),
            calib_mode ? "calib" : "normal", stock_ccr,
-           stock_valid ? "flash" : "none");
+           stock_valid ? "flash" : "none", PD_WIRING);
     printf("commands: v d s c p e j J r g z k m x n w y b i a q Q\n");
     if (rail_armed)
         printf("rail trigger armed from flash (left=%u src=%u thr_mv=%u): q disarms\n",

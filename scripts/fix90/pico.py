@@ -249,7 +249,10 @@ class SimPico(PicoBase):
 
     sim = True
 
-    def __init__(self):
+    def __init__(self, pd="gate"):
+        # wiring the emulated firmware reports in 'v' (pd=gate | pd=direct);
+        # pd=None emulates an older firmware without the field
+        self.pd = pd
         self.ccr = 90
         self.stock = 90
         self.flash = "none"
@@ -320,7 +323,7 @@ class SimPico(PicoBase):
                       "normal" if self.flash == "valid" else "calib", self.ccr, self.ccr * 100 // 222,
                       (self.ccr * 10000 // 222) % 100, self.stock, self.flash, self.rst, self.armed,
                       int(self.fired), int(self.auto), self.left, self.now))
-            out = [st]
+            out = [st] if self.pd is None else [st, "pd=%s" % self.pd]
             if self.fired and self.result:
                 out.append("rail " + self.result)
             return out + ["ok"]

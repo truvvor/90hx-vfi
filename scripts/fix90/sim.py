@@ -393,9 +393,9 @@ class SimWorld:
 
     sim = True
 
-    def __init__(self, seed=1, profile="card2", iff_reaches_fpf=True, primary_rail=1):
+    def __init__(self, seed=1, profile="card2", iff_reaches_fpf=True, primary_rail=1, pd="gate"):
         self.card = SimCard(profile, seed, iff_reaches_fpf, primary_rail)
-        self.pico = SimPico()
+        self.pico = SimPico(pd=pd)     # wiring of the emulated firmware: pd= in 'v'
         self.pico.flash = "valid"
         self.late_fire = False        # test hook: the crossing is seen too late to fire
         self.no_fire = False          # test hook: the rail never crosses thr_mv

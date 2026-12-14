@@ -302,8 +302,9 @@ class CampaignReport:
 
 class Campaign:
     def __init__(self, world, plan="row200", journal=None, execute=False, budget=40,
-                 planner=None, log=print, confirm=None):
+                 planner=None, log=print, confirm=None, pd=None):
         self.world = world
+        self.pd = pd                # 'gate' | 'direct': wiring the board must have
         self.plan = plan
         self.journal = journal or Journal(None)
         self.execute = execute
@@ -329,6 +330,13 @@ class Campaign:
         r = self.report
         r.journal = getattr(self.journal, "path", "") or ""
         self.journal.event("start", plan=self.plan, sim=r.sim, execute=self.execute)
+        if self.pd and self.world.pico.status().get("pd") != self.pd:
+            r.outcome = "wrong-firmware"
+            r.baseline = ("прошивка сообщает pd=%r, плата собрана как %r: прошить нужный UF2"
+                          % (self.world.pico.status().get("pd"), self.pd))
+            self.log(r.baseline)
+            self.journal.event("wrong-firmware", want=self.pd)
+            return r
         try:
             reads, v0 = self._classify()
         except (Bar0Error, OSError) as e:

@@ -8,7 +8,7 @@
     python -m fix90.cli dry-run [--plan row200|iff516] [--seed N] [--iff-reaches-fpf 0|1]
     python -m fix90.cli pretest --plan P --bdf BDF [--uuid U]
     python -m fix90.cli burn --plan P --bdf BDF --uuid U --execute
-    python -m fix90.cli campaign --plan P --bdf BDF --port COMx --uuid U --execute [--rails 1]
+    python -m fix90.cli campaign --plan P --bdf BDF --port COMx --uuid U --execute [--rails 1] [--pd direct]
     python -m fix90.cli pico --port COMx status | store | arm <8 args> | disarm | result | shot | trace
     python -m fix90.cli pico --port COMx auto [N] | autooff     # auto-arm for the next N Pico boots
 
@@ -196,7 +196,7 @@ def cmd_campaign(args):
                       restore_decode=not args.no_restore_decode)
     camp = Campaign(world, plan=args.plan, journal=Journal(args.journal), execute=args.execute,
                     budget=args.budget,
-                    planner=(Planner(rails=args.rails) if args.rails else None),
+                    planner=(Planner(rails=args.rails) if args.rails else None), pd=args.pd,
                     confirm=(lambda: input("НЕОБРАТИМО: прожечь %s? введите ДА: " % args.plan).strip() == "ДА")
                     if args.execute else None)
     rep = camp.run()
@@ -261,6 +261,9 @@ def build_parser():
     p.add_argument("--rails", type=parse_rails,
                    help="актуаторы для перебора: 1 = NVVDD, 2 = MSVDD, 3 = обе сразу; по умолчанию 2,1 "
                         "(сначала MSVDD, потом NVVDD); для платы с одним каналом укажите 1")
+    p.add_argument("--pd", choices=("gate", "direct"),
+                   help="как собрана плата: gate = через транзистор, direct = ножка Pico -> R_pd -> REFIN; "
+                        "кампания останавливается, если прошивка Pico сообщает другое")
     p.add_argument("--no-restore-decode", action="store_true",
                    help="do not call the upstream restore_config when BAR0 is dead after a power cycle")
     p.set_defaults(fn=cmd_campaign)
