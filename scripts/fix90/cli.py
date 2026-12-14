@@ -8,7 +8,7 @@
     python -m fix90.cli dry-run [--plan row200|iff516] [--seed N] [--iff-reaches-fpf 0|1]
     python -m fix90.cli pretest --plan P --bdf BDF [--uuid U]
     python -m fix90.cli burn --plan P --bdf BDF --uuid U --execute
-    python -m fix90.cli campaign --plan P --bdf BDF --port COMx --uuid U --execute
+    python -m fix90.cli campaign --plan P --bdf BDF --port COMx --uuid U --execute [--rails 1]
     python -m fix90.cli pico --port COMx status | store | arm <8 args> | disarm | result | shot | trace
     python -m fix90.cli pico --port COMx auto [N] | autooff     # auto-arm for the next N Pico boots
 
@@ -31,7 +31,7 @@ from fix90 import ga102kf as kf                                # noqa: E402
 from fix90 import iff as iffmod                                # noqa: E402
 from fix90.bar0 import Bar0Error, ReplayBar0, SysfsBar0        # noqa: E402
 from fix90.burn import Burner, Journal                         # noqa: E402
-from fix90.campaign import Campaign, RealWorld                 # noqa: E402
+from fix90.campaign import Campaign, Planner, RealWorld       # noqa: E402
 from fix90.fuseregs import FuseRegs                            # noqa: E402
 from fix90.pico import Pico, PicoError, RailParams             # noqa: E402
 from fix90.sim import SimWorld                                 # noqa: E402
@@ -174,11 +174,29 @@ def cmd_burn(args):
     return 0 if rep.status in ("programmed+verified", "validated") else 1
 
 
+def parse_rails(text):
+    """--rails: actuator masks to sweep.  1 = NVVDD, 2 = MSVDD, 3 = both at once.
+    An NVVDD-only board takes '1'; the default sweeps MSVDD first, then NVVDD."""
+    out = []
+    for part in str(text).replace(" ", "").split(","):
+        if not part:
+            continue
+        if part not in ("1", "2", "3"):
+            raise argparse.ArgumentTypeError(
+                "rails: expected a subset of 1 (NVVDD), 2 (MSVDD), 3 (both), got %r" % text)
+        if int(part) not in out:
+            out.append(int(part))
+    if not out:
+        raise argparse.ArgumentTypeError("rails: empty list")
+    return tuple(out)
+
+
 def cmd_campaign(args):
     world = RealWorld(args.bdf, args.port, args.uuid, open_rw=args.execute,
                       restore_decode=not args.no_restore_decode)
     camp = Campaign(world, plan=args.plan, journal=Journal(args.journal), execute=args.execute,
                     budget=args.budget,
+                    planner=(Planner(rails=args.rails) if args.rails else None),
                     confirm=(lambda: input("НЕОБРАТИМО: прожечь %s? введите ДА: " % args.plan).strip() == "ДА")
                     if args.execute else None)
     rep = camp.run()
@@ -240,6 +258,9 @@ def build_parser():
     p.add_argument("--bdf", required=True); p.add_argument("--port", required=True); p.add_argument("--uuid")
     p.add_argument("--execute", action="store_true"); p.add_argument("--budget", type=int, default=40)
     p.add_argument("--journal"); p.add_argument("--json")
+    p.add_argument("--rails", type=parse_rails,
+                   help="актуаторы для перебора: 1 = NVVDD, 2 = MSVDD, 3 = обе сразу; по умолчанию 2,1 "
+                        "(сначала MSVDD, потом NVVDD); для платы с одним каналом укажите 1")
     p.add_argument("--no-restore-decode", action="store_true",
                    help="do not call the upstream restore_config when BAR0 is dead after a power cycle")
     p.set_defaults(fn=cmd_campaign)
